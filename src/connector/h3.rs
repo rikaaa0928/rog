@@ -1129,25 +1129,16 @@ mod tests {
             "still-alive"
         );
 
-        // Next connect opens conn #2; simulate a second stalled connection -> triggers H2 cooldown
-        let _stream_c = connector.connect("3.3.3.3:443".to_string()).await.unwrap();
-        {
-            let mut conn = connector.pool[0].lock().await.clone().unwrap();
-            assert_eq!(conn.id, 2);
-            let (mut recv, _send) = connector
-                .try_open_on_conn(&connector.pool[0], &mut conn, H3_RAW_STREAM_PATH)
-                .await
-                .unwrap();
-            if let ClientRecvBody::H3 {
-                ref mut on_unresponsive,
-                ..
-            } = recv
-            {
-                if let Some(cb) = on_unresponsive.take() {
-                    cb();
-                }
-            }
-        }
+        // Next connect opens conn #2; simulate a DNS UDP tunnel timeout before headers via note_timeout() -> triggers H2 cooldown
+        let (mut udp_reader, _udp_writer) = connector
+            .udp_tunnel("192.168.0.48:53000".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(connector.pool[0].lock().await.as_ref().unwrap().id, 2);
+        udp_reader.note_timeout();
+        drop(udp_reader);
+        assert!(connector.pool[0].lock().await.is_none());
         assert!(connector.is_h3_in_cooldown());
     }
 

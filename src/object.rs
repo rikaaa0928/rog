@@ -30,10 +30,24 @@ impl Object {
         router: Arc<dyn RouterSet>,
         observe_registry: ObserveRegistry,
     ) -> Self {
+        Self::new_with_cache(
+            config,
+            router,
+            Arc::new(Mutex::new(HashMap::new())),
+            observe_registry,
+        )
+    }
+
+    pub fn new_with_cache(
+        config: Arc<ObjectConfig>,
+        router: Arc<dyn RouterSet>,
+        connector_cache: Arc<Mutex<HashMap<String, Arc<Box<dyn RunConnector>>>>>,
+        observe_registry: ObserveRegistry,
+    ) -> Self {
         Self {
             config,
             router,
-            connector_cache: Arc::new(Mutex::new(HashMap::new())), // Initialize cache
+            connector_cache,
             observe_registry,
         }
     }

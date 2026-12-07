@@ -40,7 +40,7 @@ const SWR_RETRY_BASE_MS: u64 = 500;
 const HEDGE_MAX_DELAY_MS: u64 = 250;
 const MAX_BG_PREFETCH_TASKS: usize = 32;
 
-type ConnectorCache = Mutex<HashMap<String, Arc<Box<dyn RunConnector>>>>;
+pub(crate) type ConnectorCache = Arc<Mutex<HashMap<String, Arc<Box<dyn RunConnector>>>>>;
 
 #[derive(Clone)]
 struct UpstreamTarget {
@@ -143,11 +143,29 @@ pub(crate) struct DnsServer {
     counters: Counters,
 }
 impl DnsServer {
+    #[allow(dead_code)]
     pub(crate) async fn bind(
+        cfg: DnsConfig,
+        config: Config,
+        router: Arc<dyn RouterSet>,
+        table: Arc<IpDomainTable>,
+    ) -> io::Result<Arc<Self>> {
+        Self::bind_with_cache(
+            cfg,
+            config,
+            router,
+            table,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_with_cache(
         cfg: DnsConfig,
         mut config: Config,
         router: Arc<dyn RouterSet>,
         table: Arc<IpDomainTable>,
+        cache: ConnectorCache,
     ) -> io::Result<Arc<Self>> {
         config.apply_defaults();
         let bind_addr: SocketAddr = cfg
@@ -182,7 +200,7 @@ impl DnsServer {
             config,
             router,
             table,
-            cache: Mutex::new(HashMap::new()),
+            cache,
             response_cache: StdMutex::new(LruCache::new(cache_cap)),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
             prefetch_permits: Arc::new(Semaphore::new(MAX_BG_PREFETCH_TASKS)),
@@ -612,9 +630,9 @@ impl DnsServer {
             let query = query.clone();
             let attempt_deadline = (tokio::time::Instant::now() + upstream_timeout).min(deadline);
             tasks.spawn(async move {
-                let fut = async {
+                let (mut reader, _writer) = match timeout_at(attempt_deadline, async {
                     let connector = server.get_connector(&target.outbound, &target.cfg).await?;
-                    let (mut reader, writer) = connector
+                    let (reader, writer) = connector
                         .udp_tunnel(norm_client.to_string())
                         .await?
                         .ok_or_else(|| io::Error::other("DNS connector has no UDP tunnel"))?;
@@ -629,6 +647,23 @@ impl DnsServer {
                             data: bytes,
                         })
                         .await?;
+                    Ok::<_, io::Error>((reader, writer))
+                })
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "DNS upstream {} via {} timed out",
+                                target.upstream, target.outbound
+                            ),
+                        ));
+                    }
+                };
+                let read_fut = async {
                     loop {
                         let packet = reader.read().await?;
                         if packet.meta.dst_addr.parse::<IpAddr>().ok() != Some(target.upstream.ip())
@@ -657,12 +692,20 @@ impl DnsServer {
                         return Ok((packet.data, response));
                     }
                 };
-                match timeout_at(attempt_deadline, fut).await {
+                match timeout_at(attempt_deadline, read_fut).await {
                     Ok(res) => res,
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("DNS upstream {} via {} timed out", target.upstream, target.outbound),
-                    )),
+                    Err(_) => {
+                        if upstream_timeout >= Duration::from_millis(500) {
+                            reader.note_timeout();
+                        }
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "DNS upstream {} via {} timed out",
+                                target.upstream, target.outbound
+                            ),
+                        ))
+                    }
                 }
             });
         };
@@ -2212,6 +2255,242 @@ exclude=[]
 
         token.cancel();
         task.await.unwrap().unwrap();
+        t_up.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_timeout_notifies_reader_and_shares_connector_cache() {
+        use crate::def::{RunStream, RunUdpReader, RunUdpWriter};
+        use std::sync::atomic::AtomicUsize;
+
+        struct StallingReader {
+            timeouts: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl RunUdpReader for StallingReader {
+            async fn read(&mut self) -> io::Result<UDPPacket> {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            fn note_timeout(&mut self) {
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        struct NoopWriter;
+        #[async_trait::async_trait]
+        impl RunUdpWriter for NoopWriter {
+            async fn write(&self, _packet: UDPPacket) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct MockConnector {
+            timeouts: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl RunConnector for MockConnector {
+            async fn connect(&self, _addr: String) -> io::Result<Box<dyn RunStream>> {
+                Err(io::Error::other("unused"))
+            }
+            async fn udp_tunnel(
+                &self,
+                _src_addr: String,
+            ) -> io::Result<Option<(Box<dyn RunUdpReader>, Box<dyn RunUdpWriter>)>> {
+                Ok(Some((
+                    Box::new(StallingReader {
+                        timeouts: self.timeouts.clone(),
+                    }),
+                    Box::new(NoopWriter),
+                )))
+            }
+        }
+
+        let cfg: Config = toml::from_str(
+            r#"
+listener=[]
+[dns]
+endpoint="127.0.0.1:5353"
+router="main"
+default_servers=["1.1.1.1:53"]
+disable_aaaa=false
+upstream_timeout_ms=550
+request_timeout_ms=1500
+[[connector]]
+name="shared"
+proto="tcp"
+[[router]]
+name="main"
+default="shared"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let table = Arc::new(IpDomainTable::new(100, 10, 100));
+        let router = Arc::new(DefaultRouter::new(&cfg.router, &[], Resolver::new()).await);
+        let mut settings = cfg.dns.clone().unwrap();
+        settings.endpoint = "127.0.0.1:0".into();
+
+        let timeouts = Arc::new(AtomicUsize::new(0));
+        let shared_cache: ConnectorCache = Arc::new(Mutex::new(HashMap::new()));
+        shared_cache.lock().await.insert(
+            "shared".to_string(),
+            Arc::new(Box::new(MockConnector {
+                timeouts: timeouts.clone(),
+            })),
+        );
+
+        let server =
+            DnsServer::bind_with_cache(settings, cfg, router, table, shared_cache.clone())
+                .await
+                .unwrap();
+        let addr = server.socket.local_addr().unwrap();
+        let token = CancellationToken::new();
+        let task = tokio::spawn(server.run(token.clone()));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut q = Message::new();
+        q.set_id(707).add_query(Query::query(
+            Name::from_ascii("timeout.example.").unwrap(),
+            RecordType::A,
+        ));
+        client.send_to(&q.to_vec().unwrap(), addr).await.unwrap();
+        let mut buf = vec![0; 65535];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(resp.response_code(), ResponseCode::ServFail);
+        assert_eq!(timeouts.load(Ordering::Relaxed), 1);
+
+        token.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dns_server_keeps_udp_writer_alive_over_h3_and_h2_tunnels() {
+        use crate::def::{RunAccStream, RunListener};
+        use crate::listener::h3::H3Listener;
+        use crate::object::config::ObjectConfig;
+
+        let (upstream, t_up) = mock("203.0.113.55", ResponseCode::NoError).await;
+        let probe_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+        let listen_addr = format!("127.0.0.1:{port}");
+
+        let listener_cfg = crate::def::config::Listener {
+            name: "test-h3".to_string(),
+            proto: "h3".to_string(),
+            endpoint: listen_addr.clone(),
+            router: "default".to_string(),
+            user: None,
+            pw: Some("secret123".to_string()),
+            options: None,
+        };
+        let obj_cfg = ObjectConfig {
+            server_id: "test".to_string(),
+            listener: listener_cfg,
+            connector: HashMap::new(),
+        };
+        let h3_listener = H3Listener::new(obj_cfg);
+        let acceptor = Arc::new(h3_listener.listen(&listen_addr).await.unwrap());
+        let acc_clone = acceptor.clone();
+        let acc_task = tokio::spawn(async move {
+            while let Ok((acc_stream, _)) = acc_clone.accept().await {
+                tokio::spawn(async move {
+                    if let RunAccStream::UDPSocket((mut r, w)) = acc_stream {
+                        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        let mut buf = vec![0u8; 65535];
+                        while let Ok(pkt) = r.read().await {
+                            let dst: SocketAddr =
+                                format!("{}:{}", pkt.meta.dst_addr, pkt.meta.dst_port)
+                                    .parse()
+                                    .unwrap();
+                            sock.send_to(&pkt.data, dst).await.unwrap();
+                            // Wait for UDP reply while keeping `r` alive — if the client dropped
+                            // its writer early, `r.read()` would return EOF and abort here!
+                            tokio::select! {
+                                res = sock.recv_from(&mut buf) => {
+                                    if let Ok((n, _)) = res {
+                                        let _ = w.write(UDPPacket {
+                                            meta: pkt.meta,
+                                            data: buf[..n].to_vec(),
+                                        }).await;
+                                    }
+                                }
+                                eof = r.read() => {
+                                    if eof.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for endpoint in [
+            format!("h3c://127.0.0.1:{port}"),
+            format!("h2c://127.0.0.1:{port}"),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+listener=[]
+[dns]
+endpoint="127.0.0.1:5353"
+router="main"
+default_servers=["{upstream}"]
+disable_aaaa=false
+upstream_timeout_ms=1500
+request_timeout_ms=3000
+[[connector]]
+name="tunnel"
+proto="h3"
+endpoint="{endpoint}"
+pw="secret123"
+[[router]]
+name="main"
+default="tunnel"
+"#
+            ))
+            .unwrap();
+            cfg.validate().unwrap();
+            let table = Arc::new(IpDomainTable::new(100, 10, 100));
+            let router = Arc::new(DefaultRouter::new(&cfg.router, &[], Resolver::new()).await);
+            let mut settings = cfg.dns.clone().unwrap();
+            settings.endpoint = "127.0.0.1:0".into();
+
+            let server = DnsServer::bind(settings, cfg, router, table).await.unwrap();
+            let addr = server.socket.local_addr().unwrap();
+            let token = CancellationToken::new();
+            let task = tokio::spawn(server.run(token.clone()));
+
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut q = Message::new();
+            q.set_id(808).add_query(Query::query(
+                Name::from_ascii("tunnel.example.").unwrap(),
+                RecordType::A,
+            ));
+            client.send_to(&q.to_vec().unwrap(), addr).await.unwrap();
+            let mut buf = vec![0; 65535];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let resp = Message::from_vec(&buf[..n]).unwrap();
+            assert_eq!(
+                resp.response_code(),
+                ResponseCode::NoError,
+                "DNS over {endpoint} failed"
+            );
+            assert_eq!(resp.answers().len(), 1);
+
+            token.cancel();
+            task.await.unwrap().unwrap();
+        }
+
+        acc_task.abort();
         t_up.abort();
     }
 }

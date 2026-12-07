@@ -90,6 +90,9 @@ pub async fn run(options: RunOptions) -> std::io::Result<()> {
         }
     }
 
+    let shared_connector_cache: dns::server::ConnectorCache =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+
     // Bind before starting business listeners so failures cannot leave a partial service.
     let dns_server = if let (Some(dns_cfg), Some(table)) = (&cfg.dns, &dns_table) {
         if dns_cfg.suppress_ipv6_ra {
@@ -101,11 +104,12 @@ pub async fn run(options: RunOptions) -> std::io::Result<()> {
             crate::util::ra_suppress::disable_ra_suppression();
         }
         Some(
-            dns::server::DnsServer::bind(
+            dns::server::DnsServer::bind_with_cache(
                 dns_cfg.clone(),
                 cfg.clone(),
                 router.clone(),
                 table.clone(),
+                shared_connector_cache.clone(),
             )
             .await?,
         )
@@ -156,11 +160,12 @@ pub async fn run(options: RunOptions) -> std::io::Result<()> {
         let cfg = cfg.clone();
         let router = router.clone();
         let server_id = server_id.clone();
+        let connector_cache = shared_connector_cache.clone();
         let observe_registry = observe_registry.clone();
         let shutdown = shutdown.clone();
         tasks.push(spawn(async move {
             let obj_conf = Arc::new(ObjectConfig::build(listener.name.as_str(), &cfg, server_id));
-            let obj = Object::new(obj_conf, router, observe_registry);
+            let obj = Object::new_with_cache(obj_conf, router, connector_cache, observe_registry);
             obj.start_with_shutdown(shutdown).await
         }));
     }

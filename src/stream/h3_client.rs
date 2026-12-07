@@ -213,6 +213,33 @@ impl Drop for ClientRecvBody {
 }
 
 impl ClientRecvBody {
+    pub fn note_timeout(&mut self) {
+        match self {
+            ClientRecvBody::H3 {
+                headers_received,
+                on_unresponsive,
+                ..
+            } => {
+                if !*headers_received
+                    && let Some(cb) = on_unresponsive.take()
+                {
+                    cb();
+                }
+            }
+            ClientRecvBody::H2 {
+                body,
+                on_unresponsive,
+                ..
+            } => {
+                if body.is_none()
+                    && let Some(cb) = on_unresponsive.take()
+                {
+                    cb();
+                }
+            }
+        }
+    }
+
     pub async fn recv_chunk(&mut self) -> io::Result<Option<Bytes>> {
         match self {
             ClientRecvBody::H3 {
@@ -527,6 +554,10 @@ impl H3UdpClientRunReader {
 
 #[async_trait::async_trait]
 impl RunUdpReader for H3UdpClientRunReader {
+    fn note_timeout(&mut self) {
+        self.recv.note_timeout();
+    }
+
     async fn read(&mut self) -> io::Result<UDPPacket> {
         loop {
             if let Some(frame) = self.decoder.next_frame()? {

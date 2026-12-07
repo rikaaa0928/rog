@@ -172,6 +172,7 @@ pub trait RouterSet: Send + Sync {
 #[async_trait::async_trait]
 pub trait RunUdpReader: Send {
     async fn read(&mut self) -> Result<UDPPacket>;
+    fn note_timeout(&mut self) {}
 }
 
 #[async_trait::async_trait]
