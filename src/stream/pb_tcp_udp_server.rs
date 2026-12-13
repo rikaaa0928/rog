@@ -45,7 +45,7 @@ impl RunUdpReader for PbTcpUdpServerReader {
             req.src_addr = Some(decrypt_field(enc, &self.pw)?);
         }
         if let Some(payload) = req.payload {
-            req.payload = Some(decrypt_bytes(&payload, &self.pw)?);
+            req.payload = Some(decrypt_bytes(&payload, &self.pw)?.into());
         }
         req.try_into()
             .map_err(|_| std::io::Error::other("pb tcp udp req convert error"))
@@ -64,7 +64,7 @@ impl RunUdpWriter for PbTcpUdpServerWriter {
         if let Some(ref v) = res.src_addr {
             res.src_addr = Some(encrypt_field(v, &self.pw)?);
         }
-        res.payload = encrypt_bytes(&res.payload, &self.pw)?;
+        res.payload = encrypt_bytes(&res.payload, &self.pw)?.into();
         let mut w = self.writer.lock().await;
         write_frame(&mut *w, &res).await
     }

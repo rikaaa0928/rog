@@ -9,6 +9,7 @@ pub const H3_RAW_STREAM_PATH: &str = "/moe.rikaaa0928.rog.RogService/RawStream";
 pub const H3_RAW_UDP_PATH: &str = "/moe.rikaaa0928.rog.RogService/RawUdp";
 
 pub const MAX_LPM_FRAME_SIZE: usize = 16 * 1024 * 1024;
+const DECODER_SHRINK_THRESHOLD: usize = 256 * 1024;
 
 pub const ATYP_SAME: u8 = 0x00;
 pub const ATYP_IPV4: u8 = 0x01;
@@ -17,23 +18,77 @@ pub const ATYP_IPV6: u8 = 0x04;
 
 /// Standard 5-byte gRPC Length-Prefixed-Message (LPM) decoder:
 /// `[Compressed-Flag (1B = 0x00)][Message-Length (4B u32 BE)][Payload]`
+///
+/// Includes a zero-copy `Bytes` fast path when incoming chunks align cleanly
+/// with one or more complete LPM frames.
 #[derive(Default)]
 pub struct LpmDecoder {
+    pending: Option<Bytes>,
     buf: BytesMut,
 }
 
 impl LpmDecoder {
     pub fn new() -> Self {
         Self {
-            buf: BytesMut::with_capacity(64 * 1024),
+            pending: None,
+            buf: BytesMut::new(),
         }
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(pending) = self.pending.take() {
+            self.buf.extend_from_slice(&pending);
+        }
         self.buf.extend_from_slice(data);
     }
 
+    pub fn push_bytes(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.buf.is_empty() && self.pending.is_none() {
+            self.pending = Some(chunk);
+            return;
+        }
+        if let Some(pending) = self.pending.take() {
+            self.buf.extend_from_slice(&pending);
+        }
+        self.buf.extend_from_slice(&chunk);
+    }
+
     pub fn next_frame(&mut self) -> io::Result<Option<Bytes>> {
+        if let Some(mut pending) = self.pending.take() {
+            if pending.len() < 5 {
+                self.buf.extend_from_slice(&pending);
+                return Ok(None);
+            }
+            let len = u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
+            if len > MAX_LPM_FRAME_SIZE {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "LPM frame length {} exceeds max {}",
+                        len, MAX_LPM_FRAME_SIZE
+                    ),
+                ));
+            }
+            let total = 5 + len;
+            if pending.len() < total {
+                self.buf.extend_from_slice(&pending);
+                return Ok(None);
+            }
+            pending.advance(5);
+            let frame = pending.split_to(len);
+            if !pending.is_empty() {
+                self.pending = Some(pending);
+            }
+            return Ok(Some(frame));
+        }
+
         if self.buf.len() < 5 {
             return Ok(None);
         }
@@ -51,7 +106,11 @@ impl LpmDecoder {
             return Ok(None);
         }
         self.buf.advance(5);
-        Ok(Some(self.buf.split_to(len).freeze()))
+        let frame = self.buf.split_to(len).freeze();
+        if self.buf.is_empty() && self.buf.capacity() > DECODER_SHRINK_THRESHOLD {
+            self.buf = BytesMut::new();
+        }
+        Ok(Some(frame))
     }
 }
 
@@ -62,6 +121,19 @@ pub fn encode_lpm_frame(payload: &[u8]) -> Bytes {
     out.put_u32(payload.len() as u32);
     out.extend_from_slice(payload);
     out.freeze()
+}
+
+/// Encode raw payload into a reusable `BytesMut` scratch buffer to minimize heap allocations.
+pub fn encode_lpm_frame_into(scratch: &mut BytesMut, payload: &[u8]) -> Bytes {
+    scratch.clear();
+    let needed = 5 + payload.len();
+    if scratch.capacity() < needed {
+        scratch.reserve(needed);
+    }
+    scratch.put_u8(0x00);
+    scratch.put_u32(payload.len() as u32);
+    scratch.extend_from_slice(payload);
+    scratch.split().freeze()
 }
 
 pub fn encode_addr_port(buf: &mut BytesMut, host: &str, port: u16) -> io::Result<()> {
@@ -334,18 +406,33 @@ mod tests {
     }
 
     #[test]
+    fn test_lpm_zero_copy_bytes_fast_path() {
+        let f0 = encode_lpm_frame(b"alpha");
+        let f1 = encode_lpm_frame(b"beta-chunk");
+        let mut combined = BytesMut::new();
+        combined.extend_from_slice(&f0);
+        combined.extend_from_slice(&f1);
+        let chunk = combined.freeze();
+
+        let mut dec = LpmDecoder::new();
+        dec.push_bytes(chunk);
+        assert_eq!(&dec.next_frame().unwrap().unwrap()[..], b"alpha");
+        assert_eq!(&dec.next_frame().unwrap().unwrap()[..], b"beta-chunk");
+        assert!(dec.next_frame().unwrap().is_none());
+    }
+
+    #[test]
     fn test_udp_same_addr_compression() {
         let mut enc_last = None;
         let mut dec_last = None;
 
         let p1 = encode_udp_packet_frame("8.8.8.8", 53, &mut enc_last, b"query1").unwrap();
         let p2 = encode_udp_packet_frame("8.8.8.8", 53, &mut enc_last, b"query2").unwrap();
-        // p2 should be 6 bytes shorter than p1 (1B ATYP_SAME vs 1B ATYP + 4B IPv4 + 2B port)
         assert_eq!(p1.len() - p2.len(), 6);
 
         let mut dec = LpmDecoder::new();
-        dec.push(&p1);
-        dec.push(&p2);
+        dec.push_bytes(p1);
+        dec.push_bytes(p2);
 
         let u1 = decode_udp_packet_frame(
             dec.next_frame().unwrap().unwrap(),

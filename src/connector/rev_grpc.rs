@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::spawn;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
@@ -82,7 +82,7 @@ pub async fn start_reverse_server(
     options: &Option<HashMap<String, toml::Value>>,
 ) {
     let state = get_global_rev_grpc_state();
-    let grpc_options = GrpcTransportOptions::from_options(options);
+    let grpc_options = GrpcTransportOptions::from_grpc_options(options);
     let rog = RevGrpcServer {
         pw_map,
         state,
@@ -197,7 +197,7 @@ impl RunConnector for RevGrpcRunConnector {
 
     async fn udp_tunnel(
         &self,
-        src_addr: String,
+        _src_addr: String,
     ) -> io::Result<Option<(Box<dyn RunUdpReader>, Box<dyn RunUdpWriter>)>> {
         let manager_tx = {
             let tag = &self.cfg.name;
@@ -311,7 +311,7 @@ impl RogReverseService for RevGrpcServer {
                 )));
             }
             Entry::Vacant(entry) => {
-                let (tx, rx) = mpsc::channel(self.grpc_options.stream_channel_size_or(32));
+                let (tx, rx) = mpsc::channel(self.grpc_options.stream_channel_size_or(16));
                 entry.insert(tx);
                 rx
             }
@@ -357,17 +357,12 @@ impl RogReverseService for RevGrpcServer {
             }
 
             let (tx, rx) = mpsc::channel::<Result<RevStreamRes, Status>>(
-                self.grpc_options.stream_channel_size_or(32),
+                self.grpc_options.stream_channel_size_or(16),
             );
             let out_stream = ReceiverStream::new(rx);
 
-            // Create RunStream wrapper
-            let run_stream = RevGrpcServerRunStream::new(
-                Arc::new(Mutex::new(in_stream)),
-                tx,
-                pending.host,
-                pending.port,
-            );
+            let run_stream =
+                RevGrpcServerRunStream::new(in_stream, tx, pending.host, pending.port);
 
             if pending.tx.send(run_stream).is_err() {
                 warn!("failed to send connected stream to connector");
@@ -407,7 +402,7 @@ impl RogReverseService for RevGrpcServer {
             }
 
             let (res_tx, res_rx) = mpsc::channel::<Result<RevUdpRes, Status>>(
-                self.grpc_options.stream_channel_size_or(32),
+                self.grpc_options.stream_channel_size_or(16),
             );
             let out_stream = ReceiverStream::new(res_rx);
 
@@ -451,5 +446,97 @@ mod dns_cancel_tests {
         assert!(result.is_err());
         assert!(rx.try_recv().is_ok());
         assert!(state.pending_udp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rev_grpc_roundtrip_and_half_close() {
+        use crate::object::config::ObjectConfig;
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rev_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut pw_map = HashMap::new();
+        pw_map.insert("rev-agent".to_string(), Some("rev-secret".to_string()));
+        start_reverse_server(format!("127.0.0.1:{rev_port}"), pw_map, &None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let listener_cfg = config::Listener {
+            name: "rev-agent".to_string(),
+            proto: "rev_grpc".to_string(),
+            endpoint: format!("http://127.0.0.1:{rev_port}"),
+            router: "default".to_string(),
+            user: None,
+            pw: Some("rev-secret".to_string()),
+            options: None,
+        };
+        let obj_cfg = ObjectConfig {
+            server_id: "test".to_string(),
+            listener: listener_cfg,
+            connector: HashMap::new(),
+        };
+        let acceptor = Arc::new(
+            crate::listener::create(&obj_cfg, tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap(),
+        );
+        let acc_clone = acceptor.clone();
+        tokio::spawn(async move {
+            while let Ok((crate::def::RunAccStream::TCPStream(mut s), _)) = acc_clone.accept().await {
+                let acc_inner = acc_clone.clone();
+                tokio::spawn(async move {
+                    let (addr, _) = acc_inner.handshake(s.as_mut()).await.unwrap();
+                    let (mut r, mut w) = s.split();
+                    let mut received = Vec::new();
+                    loop {
+                        let chunk = r.read_bytes(64 * 1024).await.unwrap();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        received.extend_from_slice(&chunk);
+                    }
+                    w.write_bytes(bytes::Bytes::from(format!("rev:{}:{}:", addr.addr, addr.port)))
+                        .await
+                        .unwrap();
+                    w.write_bytes(bytes::Bytes::from(received)).await.unwrap();
+                    w.shutdown().await.unwrap();
+                });
+            }
+        });
+
+        let conn_cfg = config::Connector {
+            name: "rev-agent".to_string(),
+            proto: "rev_grpc".to_string(),
+            endpoint: None,
+            user: None,
+            pw: Some("rev-secret".to_string()),
+            dns: None,
+            ipv6: None,
+            options: None,
+        };
+        let connector = RevGrpcRunConnector::new(&conn_cfg).await.unwrap();
+        // Wait briefly for manager registration
+        for _ in 0..30 {
+            if connector.state.managers.contains_key("rev-agent") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stream = connector.connect("1.2.3.4:8080".to_string()).await.unwrap();
+        let (mut cr, mut cw) = stream.split();
+        cw.write_bytes(bytes::Bytes::from_static(b"reverse-zero-copy-payload"))
+            .await
+            .unwrap();
+        cw.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        loop {
+            let chunk = cr.read_bytes(64 * 1024).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, b"rev:1.2.3.4:8080:reverse-zero-copy-payload");
     }
 }

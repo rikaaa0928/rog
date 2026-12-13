@@ -21,8 +21,9 @@ use crate::util::h3_frame::{
 };
 
 const DEFAULT_H3_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
-const DEFAULT_H3_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+const DEFAULT_H3_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 const DEFAULT_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 512;
 const H3_STALL_FALLBACK_THRESHOLD: usize = 2;
 const H3_DATA_STALL_COOLDOWN: Duration = Duration::from_secs(120);
 const H3_HANDSHAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
@@ -61,6 +62,7 @@ impl ServerCertVerifier for NoCertVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
@@ -75,7 +77,6 @@ enum ActiveClientConn {
 
 struct ConnKeepAlive {
     _conn: ActiveClientConn,
-    _endpoint: Option<quinn::Endpoint>,
 }
 
 #[derive(Clone)]
@@ -94,12 +95,10 @@ impl PooledClientConn {
         conn: ActiveClientConn,
         quinn_conn: Option<quinn::Connection>,
         h2_alive: Option<Arc<AtomicBool>>,
-        endpoint: Option<quinn::Endpoint>,
         is_h3: bool,
     ) -> Self {
         let keep_alive = Arc::new(ConnKeepAlive {
             _conn: conn.clone(),
-            _endpoint: endpoint,
         });
         Self {
             id,
@@ -182,6 +181,20 @@ enum TransportScheme {
     HttpCleartext,
 }
 
+struct H3PoolSlot {
+    conn: Mutex<Option<PooledClientConn>>,
+    connect_lock: Mutex<()>,
+}
+
+impl H3PoolSlot {
+    fn new() -> Self {
+        Self {
+            conn: Mutex::new(None),
+            connect_lock: Mutex::new(()),
+        }
+    }
+}
+
 pub struct H3RunConnector {
     host: String,
     port: u16,
@@ -190,16 +203,16 @@ pub struct H3RunConnector {
     pw: String,
     force_h2: bool,
     fallback_h2: bool,
+    allow_ipv6: bool,
     connect_timeout: Duration,
     stream_window: u32,
     conn_window: u32,
     grpc_opts: GrpcTransportOptions,
     bootstrap_dns: Option<Vec<SocketAddr>>,
-    quinn_client_config: Option<quinn::ClientConfig>,
-    quinn_endpoint_v4: Option<quinn::Endpoint>,
-    quinn_endpoint_v6: Option<quinn::Endpoint>,
+    quinn_ep_v4: Option<quinn::Endpoint>,
+    quinn_ep_v6: Option<quinn::Endpoint>,
     tls_client_config_h2: Arc<rustls::ClientConfig>,
-    pool: Vec<Arc<Mutex<Option<PooledClientConn>>>>,
+    pool: Vec<Arc<H3PoolSlot>>,
     rr_index: AtomicUsize,
     next_conn_id: AtomicU64,
     start_instant: Instant,
@@ -288,13 +301,14 @@ impl H3RunConnector {
             .map(|s| !s.eq_ignore_ascii_case("cubic"))
             .unwrap_or(true);
 
+        let default_pool_size = if force_h2 { 4 } else { 2 };
         let pool_size = cfg
             .options
             .as_ref()
             .and_then(|o| o.get("connections"))
             .and_then(|v| v.as_integer())
             .map(|n| (n as usize).clamp(1, 16))
-            .unwrap_or(2);
+            .unwrap_or(default_pool_size);
 
         let stream_window = grpc_opts
             .initial_stream_window_size
@@ -322,7 +336,11 @@ impl H3RunConnector {
             vec![b"h2".to_vec()],
         )?);
 
-        let (quinn_client_config, quinn_endpoint_v4, quinn_endpoint_v6) =
+        let max_streams = grpc_opts
+            .max_concurrent_streams
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS);
+
+        let quinn_client_config =
             if scheme != TransportScheme::HttpCleartext && !force_h2 {
                 let quic_tls =
                     quinn::crypto::rustls::QuicClientConfig::try_from(tls_h3).map_err(|e| {
@@ -338,37 +356,45 @@ impl H3RunConnector {
                 transport.receive_window(quinn::VarInt::from_u32(conn_window));
                 transport.stream_receive_window(quinn::VarInt::from_u32(stream_window));
                 transport.send_window(u64::from(conn_window));
+                transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(max_streams));
+                transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(max_streams));
                 if use_bbr {
                     transport.congestion_controller_factory(Arc::new(
                         quinn::congestion::BbrConfig::default(),
                     ));
                 }
                 client_cfg.transport_config(Arc::new(transport));
-
-                let ep_v4 =
-                    quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-                        .ok()
-                        .map(|mut ep| {
-                            ep.set_default_client_config(client_cfg.clone());
-                            ep
-                        });
-
-                let ep_v6 =
-                    quinn::Endpoint::client(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
-                        .ok()
-                        .map(|mut ep| {
-                            ep.set_default_client_config(client_cfg.clone());
-                            ep
-                        });
-
-                (Some(client_cfg), ep_v4, ep_v6)
+                Some(client_cfg)
             } else {
-                (None, None, None)
+                None
             };
+
+        let (quinn_ep_v4, quinn_ep_v6) = if let Some(ref client_cfg) = quinn_client_config {
+            let ep_v4 =
+                quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                    .ok()
+                    .map(|mut ep| {
+                        ep.set_default_client_config(client_cfg.clone());
+                        ep
+                    });
+            let ep_v6 = if cfg.ipv6.unwrap_or(true) {
+                quinn::Endpoint::client(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+                    .ok()
+                    .map(|mut ep| {
+                        ep.set_default_client_config(client_cfg.clone());
+                        ep
+                    })
+            } else {
+                None
+            };
+            (ep_v4, ep_v6)
+        } else {
+            (None, None)
+        };
 
         let mut pool = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            pool.push(Arc::new(Mutex::new(None)));
+            pool.push(Arc::new(H3PoolSlot::new()));
         }
 
         Ok(Self {
@@ -379,14 +405,14 @@ impl H3RunConnector {
             pw,
             force_h2,
             fallback_h2,
+            allow_ipv6: cfg.ipv6.unwrap_or(true),
             connect_timeout,
             stream_window,
             conn_window,
             grpc_opts,
             bootstrap_dns,
-            quinn_client_config,
-            quinn_endpoint_v4,
-            quinn_endpoint_v6,
+            quinn_ep_v4,
+            quinn_ep_v6,
             tls_client_config_h2: tls_h2,
             pool,
             rr_index: AtomicUsize::new(0),
@@ -417,6 +443,7 @@ impl H3RunConnector {
         ca_pem_path: Option<&str>,
         alpn: Vec<Vec<u8>>,
     ) -> io::Result<rustls::ClientConfig> {
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut cfg = if insecure {
             rustls::ClientConfig::builder_with_provider(provider)
@@ -451,88 +478,147 @@ impl H3RunConnector {
     }
 
     async fn resolve_target_addrs(&self) -> io::Result<Vec<SocketAddr>> {
-        if let Some(ref servers) = self.bootstrap_dns {
-            crate::util::bootstrap::resolve(&self.host, self.port, servers).await
+        let mut addrs = if let Some(ref servers) = self.bootstrap_dns {
+            crate::util::bootstrap::resolve(&self.host, self.port, servers).await?
         } else if let Ok(ip) = self.host.parse::<IpAddr>() {
-            Ok(vec![SocketAddr::new(ip, self.port)])
+            vec![SocketAddr::new(ip, self.port)]
         } else {
             let lookup = format!("{}:{}", self.host, self.port);
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(lookup).await?.collect();
-            if addrs.is_empty() {
-                return Err(io::Error::new(
-                    ErrorKind::NotFound,
-                    format!("failed to resolve '{}'", self.host),
-                ));
-            }
-            Ok(addrs)
+            tokio::net::lookup_host(lookup).await?.collect()
+        };
+        if !self.allow_ipv6 {
+            addrs.retain(|a| a.is_ipv4());
         }
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("failed to resolve '{}'", self.host),
+            ));
+        }
+        Ok(addrs)
+    }
+
+    async fn connect_single_quinn_h3(
+        endpoint: quinn::Endpoint,
+        remote_addr: SocketAddr,
+        host: String,
+        authority: String,
+        connect_timeout: Duration,
+    ) -> io::Result<(ActiveClientConn, quinn::Connection)> {
+        let connecting = endpoint
+            .connect(remote_addr, &host)
+            .map_err(|e| io::Error::other(format!("quinn connect init error: {e}")))?;
+        let quinn_conn = tokio::time::timeout(connect_timeout, connecting)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("quinn handshake to {} timed out", remote_addr),
+                )
+            })?
+            .map_err(|e| io::Error::other(format!("quinn handshake to {} failed: {e}", remote_addr)))?;
+
+        let h3_quinn_conn = h3_quinn::Connection::new(quinn_conn.clone());
+        let mut h3_builder = h3::client::builder();
+        h3_builder.send_grease(false);
+        let (mut driver, send_request) = h3_builder
+            .build(h3_quinn_conn)
+            .await
+            .map_err(|e| io::Error::other(format!("h3 client handshake error: {e}")))?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        info!(
+            "H3 (QUIC) connection established to {} ({})",
+            authority, remote_addr
+        );
+        Ok((ActiveClientConn::H3(send_request), quinn_conn))
     }
 
     async fn establish_quinn_h3(
         &self,
         addrs: &[SocketAddr],
-    ) -> io::Result<(
-        ActiveClientConn,
-        quinn::Connection,
-        Option<quinn::Endpoint>,
-    )> {
-        let mut last_err = None;
+    ) -> io::Result<(ActiveClientConn, quinn::Connection)> {
+        let mut candidates: Vec<(SocketAddr, quinn::Endpoint)> = Vec::with_capacity(addrs.len());
         for &remote_addr in addrs {
-            let fresh_ep = self.quinn_client_config.as_ref().and_then(|cfg| {
-                let bind_addr = if remote_addr.is_ipv4() {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-                } else {
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-                };
-                quinn::Endpoint::client(bind_addr).ok().map(|mut ep| {
-                    ep.set_default_client_config(cfg.clone());
-                    ep
-                })
-            });
-            let fallback_ep = if remote_addr.is_ipv4() {
-                self.quinn_endpoint_v4.as_ref()
+            let ep = if remote_addr.is_ipv4() {
+                self.quinn_ep_v4.as_ref()
             } else {
-                self.quinn_endpoint_v6.as_ref()
+                self.quinn_ep_v6.as_ref()
             };
-            let Some(endpoint) = fresh_ep.as_ref().or(fallback_ep) else {
-                continue;
-            };
-            let connecting = match endpoint.connect(remote_addr, &self.host) {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = Some(io::Error::other(format!("quinn connect init error: {e}")));
-                    continue;
+            if let Some(ep) = ep {
+                candidates.push((remote_addr, ep.clone()));
+            }
+        }
+        if candidates.is_empty() {
+            return Err(io::Error::other("no usable address/endpoint for QUIC H3"));
+        }
+        if candidates.len() == 1 {
+            let (addr, ep) = candidates.pop().unwrap();
+            return Self::connect_single_quinn_h3(
+                ep,
+                addr,
+                self.host.clone(),
+                self.authority.clone(),
+                self.connect_timeout,
+            )
+            .await;
+        }
+
+        // Happy Eyeballs staggered race (150ms stagger) so an unreachable IPv6/IPv4 path
+        // does not stall QUIC handshake for the full connect_timeout (10s).
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut iter = candidates.into_iter();
+        if let Some((addr, ep)) = iter.next() {
+            let host = self.host.clone();
+            let authority = self.authority.clone();
+            let timeout = self.connect_timeout;
+            join_set.spawn(Self::connect_single_quinn_h3(
+                ep, addr, host, authority, timeout,
+            ));
+        }
+
+        let mut last_err = None;
+        let stagger = Duration::from_millis(150);
+        loop {
+            if let Some((next_addr, next_ep)) = iter.next() {
+                tokio::select! {
+                    biased;
+                    res = join_set.join_next() => {
+                        match res {
+                            Some(Ok(Ok(ok))) => {
+                                join_set.abort_all();
+                                return Ok(ok);
+                            }
+                            Some(Ok(Err(e))) => last_err = Some(e),
+                            Some(Err(e)) => last_err = Some(io::Error::other(e.to_string())),
+                            None => {}
+                        }
+                        let host = self.host.clone();
+                        let authority = self.authority.clone();
+                        let timeout = self.connect_timeout;
+                        join_set.spawn(Self::connect_single_quinn_h3(
+                            next_ep, next_addr, host, authority, timeout,
+                        ));
+                    }
+                    _ = tokio::time::sleep(stagger) => {
+                        let host = self.host.clone();
+                        let authority = self.authority.clone();
+                        let timeout = self.connect_timeout;
+                        join_set.spawn(Self::connect_single_quinn_h3(
+                            next_ep, next_addr, host, authority, timeout,
+                        ));
+                    }
                 }
-            };
-            match tokio::time::timeout(self.connect_timeout, connecting).await {
-                Ok(Ok(quinn_conn)) => {
-                    let h3_quinn_conn = h3_quinn::Connection::new(quinn_conn.clone());
-                    let mut h3_builder = h3::client::builder();
-                    h3_builder.send_grease(false);
-                    let (mut driver, send_request) = h3_builder
-                        .build(h3_quinn_conn)
-                        .await
-                        .map_err(|e| io::Error::other(format!("h3 client handshake error: {e}")))?;
-                    tokio::spawn(async move {
-                        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-                    });
-                    info!(
-                        "H3 (QUIC) connection established to {} ({})",
-                        self.authority, remote_addr
-                    );
-                    return Ok((ActiveClientConn::H3(send_request), quinn_conn, fresh_ep));
-                }
-                Ok(Err(e)) => {
-                    last_err = Some(io::Error::other(format!(
-                        "quinn handshake to {} failed: {e}",
-                        remote_addr
-                    )));
-                }
-                Err(_) => {
-                    last_err = Some(io::Error::new(
-                        ErrorKind::TimedOut,
-                        format!("quinn handshake to {} timed out", remote_addr),
-                    ));
+            } else {
+                match join_set.join_next().await {
+                    Some(Ok(Ok(ok))) => {
+                        join_set.abort_all();
+                        return Ok(ok);
+                    }
+                    Some(Ok(Err(e))) => last_err = Some(e),
+                    Some(Err(e)) => last_err = Some(io::Error::other(e.to_string())),
+                    None => break,
                 }
             }
         }
@@ -661,7 +747,7 @@ impl H3RunConnector {
         match self.scheme {
             TransportScheme::HttpCleartext => {
                 let (conn, alive) = self.establish_h2(&addrs, false, false).await?;
-                Ok(PooledClientConn::new(id, conn, None, Some(alive), None, false))
+                Ok(PooledClientConn::new(id, conn, None, Some(alive), false))
             }
             TransportScheme::HttpsOrH3 | TransportScheme::H3Insecure => {
                 if self.force_h2 || (self.fallback_h2 && self.is_h3_in_cooldown()) {
@@ -672,17 +758,15 @@ impl H3RunConnector {
                         conn,
                         None,
                         Some(alive),
-                        None,
                         false,
                     ));
                 }
                 match self.establish_quinn_h3(&addrs).await {
-                    Ok((conn, quinn_conn, ep)) => Ok(PooledClientConn::new(
+                    Ok((conn, quinn_conn)) => Ok(PooledClientConn::new(
                         id,
                         conn,
                         Some(quinn_conn),
                         None,
-                        ep,
                         true,
                     )),
                     Err(h3_err) => {
@@ -698,7 +782,6 @@ impl H3RunConnector {
                                 conn,
                                 None,
                                 Some(alive),
-                                None,
                                 false,
                             ))
                         } else {
@@ -728,7 +811,7 @@ impl H3RunConnector {
 
     async fn try_open_on_conn(
         &self,
-        slot: &Arc<Mutex<Option<PooledClientConn>>>,
+        slot: &Arc<H3PoolSlot>,
         pooled: &mut PooledClientConn,
         path: &str,
     ) -> io::Result<(ClientRecvBody, ClientSendBody)> {
@@ -764,14 +847,14 @@ impl H3RunConnector {
             // Only evict the connection from the pool slot so new streams open a fresh
             // connection; in-flight healthy streams keep their own ConnKeepAlive guard and
             // are not terminated by a sibling stream's stall/timeout.
-            if let Ok(mut guard) = slot_ref.try_lock() {
+            if let Ok(mut guard) = slot_ref.conn.try_lock() {
                 if guard.as_ref().map(|c| c.id) == Some(conn_id) {
                     *guard = None;
                 }
             } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let slot_async = slot_ref.clone();
                 handle.spawn(async move {
-                    let mut guard = slot_async.lock().await;
+                    let mut guard = slot_async.conn.lock().await;
                     if guard.as_ref().map(|c| c.id) == Some(conn_id) {
                         *guard = None;
                     }
@@ -851,8 +934,8 @@ impl H3RunConnector {
         }
     }
 
-    async fn clear_slot_if_same(&self, slot: &Arc<Mutex<Option<PooledClientConn>>>, conn_id: u64) {
-        let mut guard = slot.lock().await;
+    async fn clear_slot_if_same(&self, slot: &Arc<H3PoolSlot>, conn_id: u64) {
+        let mut guard = slot.conn.lock().await;
         if guard.as_ref().map(|c| c.id) == Some(conn_id) {
             *guard = None;
         }
@@ -860,49 +943,57 @@ impl H3RunConnector {
 
     async fn open_bidi_stream(&self, path: &str) -> io::Result<(ClientRecvBody, ClientSendBody)> {
         let start = self.rr_index.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+        let slot = &self.pool[start];
 
-        // Fast pass: reuse any unlocked, alive pooled slot before blocking on connection setup.
-        for offset in 0..self.pool.len() {
-            let slot = &self.pool[(start + offset) % self.pool.len()];
-            let existing = match slot.try_lock() {
-                Ok(mut guard) => {
-                    if let Some(ref conn) = *guard {
-                        if conn.is_alive() {
-                            Some(conn.clone())
-                        } else {
-                            *guard = None;
-                            None
-                        }
-                    } else {
-                        None
-                    }
+        // 1. Fast path on assigned round-robin shard (`conn` lock never held across network I/O)
+        let existing = {
+            let mut guard = slot.conn.lock().await;
+            if let Some(ref conn) = *guard {
+                if conn.is_alive() {
+                    Some(conn.clone())
+                } else {
+                    *guard = None;
+                    None
                 }
-                Err(_) => None,
-            };
-            if let Some(mut conn) = existing {
-                let conn_id = conn.id;
-                if let Ok(pair) = self.try_open_on_conn(slot, &mut conn, path).await {
-                    return Ok(pair);
-                }
-                self.clear_slot_if_same(slot, conn_id).await;
+            } else {
+                None
             }
+        };
+        if let Some(mut conn) = existing {
+            let conn_id = conn.id;
+            if let Ok(pair) = self.try_open_on_conn(slot, &mut conn, path).await {
+                return Ok(pair);
+            }
+            self.clear_slot_if_same(slot, conn_id).await;
         }
 
-        // Slow pass: serialize connection creation on the chosen slot.
-        let slot = &self.pool[start];
-        let mut guard = slot.lock().await;
-        if let Some(ref mut conn) = *guard {
-            if conn.is_alive() {
-                if let Ok(pair) = self.try_open_on_conn(slot, conn, path).await {
-                    return Ok(pair);
+        // 2. Per-shard connection setup (`connect_lock` serializes ONLY on this shard,
+        //    so concurrent startup bursts populate all pool shards evenly rather than piling onto shard 0)
+        let _connect_guard = slot.connect_lock.lock().await;
+        let existing_after_lock = {
+            let mut guard = slot.conn.lock().await;
+            if let Some(ref conn) = *guard {
+                if conn.is_alive() {
+                    Some(conn.clone())
+                } else {
+                    *guard = None;
+                    None
                 }
+            } else {
+                None
             }
-            *guard = None;
+        };
+        if let Some(mut conn) = existing_after_lock {
+            let conn_id = conn.id;
+            if let Ok(pair) = self.try_open_on_conn(slot, &mut conn, path).await {
+                return Ok(pair);
+            }
+            self.clear_slot_if_same(slot, conn_id).await;
         }
 
         let mut fresh_conn = self.create_new_connection().await?;
         let pair = self.try_open_on_conn(slot, &mut fresh_conn, path).await?;
-        *guard = Some(fresh_conn);
+        *slot.conn.lock().await = Some(fresh_conn);
         Ok(pair)
     }
 }
@@ -1041,7 +1132,7 @@ mod tests {
 
             // Establish connection with sibling stream A (not yet closed)
             let mut stream_a = connector.connect("1.1.1.1:443".to_string()).await.unwrap();
-            let first_conn_id = connector.pool[0].lock().await.as_ref().unwrap().id;
+            let first_conn_id = connector.pool[0].conn.lock().await.as_ref().unwrap().id;
             assert_eq!(first_conn_id, 1);
 
             // Stream B starts reading (waiting for response headers) and gets aborted immediately
@@ -1051,7 +1142,7 @@ mod tests {
             drop(stream_b);
 
             // Pooled connection ID must NOT have been evicted or incremented!
-            let pooled_id_after_abort = connector.pool[0].lock().await.as_ref().map(|c| c.id);
+            let pooled_id_after_abort = connector.pool[0].conn.lock().await.as_ref().map(|c| c.id);
             assert_eq!(
                 pooled_id_after_abort,
                 Some(first_conn_id),
@@ -1102,7 +1193,7 @@ mod tests {
 
         // Simulate an unresponsive/stalled stream on conn #1 (via internal try_open_on_conn callback)
         {
-            let mut conn = connector.pool[0].lock().await.clone().unwrap();
+            let mut conn = connector.pool[0].conn.lock().await.clone().unwrap();
             let (mut recv, _send) = connector
                 .try_open_on_conn(&connector.pool[0], &mut conn, H3_RAW_STREAM_PATH)
                 .await
@@ -1118,7 +1209,7 @@ mod tests {
             }
         }
         // Pool slot is evicted for new streams, NOT yet in cooldown (1 strike < 2)
-        assert!(connector.pool[0].lock().await.is_none());
+        assert!(connector.pool[0].conn.lock().await.is_none());
         assert!(!connector.is_h3_in_cooldown());
 
         // Healthy sibling stream_a on evicted conn #1 must STILL send/receive cleanly!
@@ -1135,10 +1226,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(connector.pool[0].lock().await.as_ref().unwrap().id, 2);
+        assert_eq!(connector.pool[0].conn.lock().await.as_ref().unwrap().id, 2);
         udp_reader.note_timeout();
         drop(udp_reader);
-        assert!(connector.pool[0].lock().await.is_none());
+        assert!(connector.pool[0].conn.lock().await.is_none());
         assert!(connector.is_h3_in_cooldown());
     }
 
@@ -1196,10 +1287,44 @@ mod tests {
         }
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let pooled = connector.pool[0].lock().await;
+        let pooled = connector.pool[0].conn.lock().await;
         if let Some(ref conn) = *pooled {
             assert!(!conn.is_alive(), "timed-out h2 connection should be marked dead");
         }
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_h3_quinn_happy_eyeballs_fast_failover() {
+        let port = free_port();
+        let _acc = spawn_test_h3_listener(port).await;
+
+        let conn_cfg = config::Connector {
+            name: "out".to_string(),
+            proto: "h3".to_string(),
+            endpoint: Some(format!("h3c://127.0.0.1:{port}")),
+            user: None,
+            pw: Some("secret123".to_string()),
+            dns: None,
+            ipv6: None,
+            options: None,
+        };
+        let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
+
+        // Bind a silent UDP blackhole socket (never replies to QUIC Initial) as address #0
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let working_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        let started = Instant::now();
+        let (_conn, _qconn) = connector
+            .establish_quinn_h3(&[blackhole_addr, working_addr])
+            .await
+            .expect("Happy Eyeballs should fail over to working QUIC address");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Happy Eyeballs failover took too long: {elapsed:?}"
+        );
     }
 }

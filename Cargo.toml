@@ -5,37 +5,31 @@ edition = "2024"
 
 [dependencies]
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query"] }
-tokio = { version = "1.35.1", features = ["rt", "rt-multi-thread", "net", "fs", "macros", "signal"] }
+tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "net", "fs", "macros", "signal"] }
 log = "0.4.20"
-#anyhow = "1.0.79"
-#clap = { version = "4.4.18", features = ["derive", "cargo"] }
 env_logger = "0.8.4"
 serde = { version = "1.0", features = ["derive"] }
-#serde_json = "1.0"
 toml = "0.8.19"
-tonic = { version = "0.14.2", features = ["tls-ring", "tls-webpki-roots"] }
-prost = "0.14.1"
-tonic-prost = "0.14.2"
+tonic = { version = "0.14.10", features = ["tls-ring", "tls-webpki-roots"] }
+prost = "0.14.6"
+tonic-prost = "0.14.10"
 async-trait = "0.1.83"
 futures = "0.3.31"
 url = "2.5.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 ipnet = "2.11.0"
-bytes = "1.5"
+bytes = "1.12"
 regex = "1.11.1"
 aho-corasick = "1.1"
 ipnetwork = "0.21.1"
 hickory-proto = "0.25.2"
 hickory-resolver = "0.25.2"
-#hickory-client = { version = "0.24.2", features = ["dns-over-rustls", "dns-over-https-rustls", "dns-over-https"] }
 uuid = { version = "1.16.0", features = ["v4", "serde"] }
-#tokio-stream = "0.1.17"
-mimalloc = { version = "0.1", default-features = false }
 tokio-util = { version = "0.7", features = ["rt"] }
 dashmap = "6.1.0"
 tokio-stream = "0.1.18"
-tower = { version = "0.5.2", features = ["util"] }
-hyper-util = { version = "0.1.17", features = ["tokio"] }
+tower = { version = "0.5.3", features = ["util"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 chacha20poly1305 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
@@ -43,21 +37,22 @@ proxy-observe = { package = "riproxy-observe", version = "0.1.1" }
 socket2 = { version = "0.6.1", features = ["all"] }
 libc = "0.2"
 lru = "0.12"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
-h2 = "0.4"
-http = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
-rustls-pki-types = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+h2 = "0.4.21"
+http = "1.6"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+rustls-pki-types = "1.16"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
 webpki-roots = "1.0"
-rcgen = "0.13"
+rcgen = "0.14"
 
+mimalloc = { version = "0.1", default-features = false }
 
 [build-dependencies]
-tonic-prost-build = "0.14.2"
+tonic-prost-build = "0.14.10"
 
 [profile.release]
 lto = true
@@ -65,8 +60,3 @@ strip = "symbols"
 
 [dev-dependencies]
 serde_json = "1"
-
-[patch.crates-io]
-h3 = { git = "https://github.com/hyperium/h3.git", rev = "14a14224242862de31e780a7907fe8839b893fd6" }
-h3-quinn = { git = "https://github.com/hyperium/h3.git", rev = "14a14224242862de31e780a7907fe8839b893fd6" }
-

@@ -1,6 +1,7 @@
 pub mod config;
 
 use crate::util::RunAddr;
+use bytes::Bytes;
 use std::any::Any;
 use std::io::{Error, ErrorKind, Result};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -18,26 +19,28 @@ pub struct StreamInfo {
 #[async_trait::async_trait]
 pub trait RunReadHalf: Send {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
-    // async fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<usize> {
-    //     let mut n = 0;
-    //     while !buf.is_empty() {
-    //         let nn = self.read(buf).await?;
-    //         if nn == 0 {
-    //             break;
-    //         }
-    //         n += nn;
-    //         buf = &mut buf[nn..];
-    //     }
-    //     if n == 0 {
-    //         return Err(Error::new(ErrorKind::UnexpectedEof, "early eof"));
-    //     }
-    //     Ok(n)
-    // }
+
+    /// Zero-copy friendly read into `Bytes`. Returns an empty `Bytes` on clean EOF.
+    async fn read_bytes(&mut self, max_len: usize) -> Result<Bytes> {
+        let mut buf = vec![0u8; max_len];
+        let n = self.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(Bytes::new());
+        }
+        buf.truncate(n);
+        Ok(Bytes::from(buf))
+    }
 }
 
 #[async_trait::async_trait]
 pub trait RunWriteHalf: Send {
     async fn write(&mut self, buf: &[u8]) -> Result<()>;
+
+    /// Zero-copy friendly write taking owned `Bytes`.
+    async fn write_bytes(&mut self, data: Bytes) -> Result<()> {
+        self.write(&data).await
+    }
+
     async fn shutdown(&mut self) -> Result<()> {
         Ok(())
     }

@@ -1,4 +1,6 @@
+use crate::consts::TCP_IO_BUFFER_SIZE;
 use crate::def::{RunReadHalf, RunStream, RunWriteHalf, StreamInfo};
+use bytes::{Bytes, BytesMut};
 use std::any::Any;
 use std::io::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6,6 +8,7 @@ use tokio::net::TcpStream;
 
 pub struct TcpReadHalf {
     reader: tokio::net::tcp::OwnedReadHalf,
+    buf: BytesMut,
 }
 
 // TcpStream 实现的写半边
@@ -19,19 +22,40 @@ pub struct TcpRunStream {
     info: StreamInfo,
 }
 
-// 为 TcpReadHalf 实现 MyReadHalf trait
 #[async_trait::async_trait]
 impl RunReadHalf for TcpReadHalf {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.reader.read(buf).await
     }
+
+    async fn read_bytes(&mut self, max_len: usize) -> Result<Bytes> {
+        if self.buf.capacity() < max_len {
+            self.buf.reserve(max_len - self.buf.len());
+        }
+        let n = self.reader.read_buf(&mut self.buf).await?;
+        if n == 0 {
+            return Ok(Bytes::new());
+        }
+        if n < max_len / 2 {
+            let copy = Bytes::copy_from_slice(&self.buf[..n]);
+            self.buf.clear();
+            return Ok(copy);
+        }
+        Ok(self.buf.split().freeze())
+    }
 }
 
-// 为 TcpWriteHalf 实现 MyWriteHalf trait
 #[async_trait::async_trait]
 impl RunWriteHalf for TcpWriteHalf {
     async fn write(&mut self, buf: &[u8]) -> Result<()> {
         self.writer.write_all(buf).await
+    }
+
+    async fn write_bytes(&mut self, data: Bytes) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.writer.write_all(&data).await
     }
 
     async fn shutdown(&mut self) -> Result<()> {
@@ -39,7 +63,6 @@ impl RunWriteHalf for TcpWriteHalf {
     }
 }
 
-// 为 MyTcpStream 实现构造方法
 impl TcpRunStream {
     pub fn new(stream: TcpStream) -> Self {
         Self {
@@ -53,7 +76,6 @@ impl TcpRunStream {
     }
 }
 
-// 为 MyTcpStream 实现 MyStream trait
 #[async_trait::async_trait]
 impl RunStream for TcpRunStream {
     fn get_info(&self) -> &StreamInfo {
@@ -67,7 +89,10 @@ impl RunStream for TcpRunStream {
     fn split(self: Box<Self>) -> (Box<dyn RunReadHalf>, Box<dyn RunWriteHalf>) {
         let (reader, writer) = self.inner.into_split();
         (
-            Box::new(TcpReadHalf { reader }),
+            Box::new(TcpReadHalf {
+                reader,
+                buf: BytesMut::with_capacity(TCP_IO_BUFFER_SIZE),
+            }),
             Box::new(TcpWriteHalf { writer }),
         )
     }

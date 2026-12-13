@@ -1,12 +1,14 @@
 use hyper_util::rt::TokioIo;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use socket2::{SockRef, TcpKeepalive};
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tonic::transport::Server;
-use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Server, Uri};
 use tower::service_fn;
 
 use crate::util::parse::parse_size;
@@ -15,6 +17,53 @@ pub(crate) const DEFAULT_TCP_KEEPALIVE_SECS: u64 = 20;
 pub(crate) const DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS: u64 = 5;
 pub(crate) const DEFAULT_TCP_KEEPALIVE_RETRIES: u32 = 3;
 pub(crate) const DEFAULT_TCP_USER_TIMEOUT_SECS: u64 = 35;
+
+pub(crate) const DEFAULT_GRPC_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_GRPC_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_GRPC_MAX_FRAME_SIZE: u32 = 64 * 1024;
+pub(crate) const DEFAULT_GRPC_MAX_CONCURRENT_STREAMS: u32 = 512;
+pub(crate) const DEFAULT_GRPC_CHANNEL_BUFFER_SIZE: usize = 1024;
+
+#[derive(Debug)]
+struct NoGrpcCertVerification;
+
+impl ServerCertVerifier for NoGrpcCertVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct TcpSocketOptions {
@@ -65,10 +114,8 @@ impl TcpSocketOptions {
         } else {
             None
         };
-        let default_user_timeout = default_tcp_user_timeout(
-            tcp_keepalive_interval,
-            tcp_keepalive_retries,
-        );
+        let default_user_timeout =
+            default_tcp_user_timeout(tcp_keepalive_interval, tcp_keepalive_retries);
         let tcp_user_timeout = match option_u64(options, &["tcp_user_timeout_secs"]) {
             Some(0) => None,
             Some(secs) => Some(Duration::from_secs(secs)),
@@ -117,11 +164,31 @@ pub(crate) struct GrpcTransportOptions {
     pub stream_channel_size: Option<usize>,
     pub max_decoding_message_size: Option<usize>,
     pub max_encoding_message_size: Option<usize>,
+    pub connections: usize,
+    pub insecure: bool,
+    pub ca_cert: Option<String>,
 }
 
 impl GrpcTransportOptions {
     pub fn from_options(options: &Option<std::collections::HashMap<String, toml::Value>>) -> Self {
-        let keep_alive = option_bool(options, &["keep_alive"], false);
+        Self::from_options_inner(options, false)
+    }
+
+    /// High-throughput defaults for `grpc` and `rev_grpc` transports:
+    /// - 8 MiB stream / 32 MiB connection H2 windows (instead of HTTP/2's 64 KiB RFC default)
+    /// - 64 KiB max frame size, 512 concurrent streams, 1024 channel buffer
+    /// - 30s HTTP/2 keepalive PINGs + 60s TCP keepalive enabled by default to survive NAT/proxies
+    pub fn from_grpc_options(
+        options: &Option<std::collections::HashMap<String, toml::Value>>,
+    ) -> Self {
+        Self::from_options_inner(options, true)
+    }
+
+    fn from_options_inner(
+        options: &Option<std::collections::HashMap<String, toml::Value>>,
+        grpc_defaults: bool,
+    ) -> Self {
+        let keep_alive = option_bool(options, &["keep_alive"], grpc_defaults);
         let keep_alive_interval = option_duration_secs(
             options,
             &["keep_alive_interval_secs", "http2_keepalive_interval_secs"],
@@ -135,12 +202,30 @@ impl GrpcTransportOptions {
         let max_message_size =
             option_size(options, &["max_message_size", "max_message_size_bytes"]);
 
-        let tcp_keepalive = option_duration_secs_opt(options, &["tcp_keepalive_secs"]);
+        let tcp_keepalive = match option_u64(options, &["tcp_keepalive_secs"]) {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None if grpc_defaults => Some(Duration::from_secs(60)),
+            None => None,
+        };
         let tcp_keepalive_interval = option_duration_secs_opt(
             options,
             &["tcp_keepalive_interval_secs"],
-        );
-        let tcp_keepalive_retries = option_u32(options, &["tcp_keepalive_retries"]);
+        )
+        .or_else(|| {
+            if grpc_defaults && tcp_keepalive.is_some() {
+                Some(Duration::from_secs(20))
+            } else {
+                None
+            }
+        });
+        let tcp_keepalive_retries = option_u32(options, &["tcp_keepalive_retries"]).or_else(|| {
+            if grpc_defaults && tcp_keepalive.is_some() {
+                Some(3)
+            } else {
+                None
+            }
+        });
         let tcp_user_timeout = match option_u64(options, &["tcp_user_timeout_secs"]) {
             Some(0) => None,
             Some(secs) => Some(Duration::from_secs(secs)),
@@ -148,6 +233,53 @@ impl GrpcTransportOptions {
                 default_tcp_user_timeout(tcp_keepalive_interval, tcp_keepalive_retries)
             }),
         };
+
+        let initial_stream_window_size = option_size_u32(
+            options,
+            &[
+                "initial_stream_window_size",
+                "http2_initial_stream_window_size",
+            ],
+        )
+        .or(if grpc_defaults {
+            Some(DEFAULT_GRPC_STREAM_WINDOW)
+        } else {
+            None
+        });
+        let initial_connection_window_size = option_size_u32(
+            options,
+            &[
+                "initial_connection_window_size",
+                "http2_initial_connection_window_size",
+            ],
+        )
+        .or(if grpc_defaults {
+            Some(DEFAULT_GRPC_CONN_WINDOW)
+        } else {
+            None
+        });
+        let max_frame_size = option_size_u32(options, &["max_frame_size", "http2_max_frame_size"])
+            .or(if grpc_defaults {
+                Some(DEFAULT_GRPC_MAX_FRAME_SIZE)
+            } else {
+                None
+            });
+        let max_concurrent_streams = option_u32(options, &["max_concurrent_streams"])
+            .or(if grpc_defaults {
+                Some(DEFAULT_GRPC_MAX_CONCURRENT_STREAMS)
+            } else {
+                None
+            });
+        let channel_buffer_size = option_usize(options, &["channel_buffer_size"]).or(
+            if grpc_defaults {
+                Some(DEFAULT_GRPC_CHANNEL_BUFFER_SIZE)
+            } else {
+                None
+            },
+        );
+        let connections = option_usize(options, &["connections"])
+            .unwrap_or(2)
+            .clamp(1, 16);
 
         Self {
             keep_alive,
@@ -168,30 +300,18 @@ impl GrpcTransportOptions {
             tcp_keepalive_retries,
             tcp_user_timeout,
             tcp_nodelay: option_bool(options, &["tcp_nodelay"], true),
-            initial_stream_window_size: option_size_u32(
-                options,
-                &[
-                    "initial_stream_window_size",
-                    "http2_initial_stream_window_size",
-                ],
-            ),
-            initial_connection_window_size: option_size_u32(
-                options,
-                &[
-                    "initial_connection_window_size",
-                    "http2_initial_connection_window_size",
-                ],
-            ),
+            initial_stream_window_size,
+            initial_connection_window_size,
             http2_adaptive_window: option_bool_opt(options, &["http2_adaptive_window"]),
             http2_max_header_list_size: option_size_u32(options, &["http2_max_header_list_size"]),
-            max_frame_size: option_size_u32(options, &["max_frame_size", "http2_max_frame_size"]),
-            max_concurrent_streams: option_u32(options, &["max_concurrent_streams"]),
+            max_frame_size,
+            max_concurrent_streams,
             concurrency_limit: option_usize(options, &["concurrency_limit"]),
             concurrency_limit_per_connection: option_usize(
                 options,
                 &["concurrency_limit_per_connection"],
             ),
-            channel_buffer_size: option_usize(options, &["channel_buffer_size"]),
+            channel_buffer_size,
             stream_channel_size: option_usize(options, &["stream_channel_size"]),
             max_decoding_message_size: option_size(
                 options,
@@ -209,6 +329,11 @@ impl GrpcTransportOptions {
                 ],
             )
             .or(max_message_size),
+            connections,
+            insecure: option_bool(options, &["insecure", "skip_cert_verify"], false),
+            ca_cert: option_value(options, &["ca_cert", "ca_path"])
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
         }
     }
 
@@ -229,6 +354,31 @@ pub(crate) fn configure_endpoint(
     mut endpoint: Endpoint,
     options: &GrpcTransportOptions,
 ) -> Endpoint {
+    if endpoint.uri().scheme_str() == Some("https") {
+        if options.insecure {
+            if let Ok(updated) = endpoint
+                .clone()
+                .tls_config_with_verifier(ClientTlsConfig::new(), Arc::new(NoGrpcCertVerification))
+            {
+                endpoint = updated;
+            }
+        } else if let Some(ref ca_path) = options.ca_cert {
+            match std::fs::read(ca_path) {
+                Ok(pem) => {
+                    if let Ok(updated) = endpoint.clone().tls_config(
+                        ClientTlsConfig::new()
+                            .ca_certificate(Certificate::from_pem(pem))
+                            .with_enabled_roots(),
+                    ) {
+                        endpoint = updated;
+                    }
+                }
+                Err(e) => {
+                    log::warn!("failed to read gRPC ca_cert '{}': {}", ca_path, e);
+                }
+            }
+        }
+    }
     if options.keep_alive {
         endpoint = endpoint
             .http2_keep_alive_interval(options.keep_alive_interval)
@@ -312,12 +462,14 @@ fn default_port(uri: &Uri) -> u16 {
 
 pub(crate) async fn connect_channel_without_proxy(
     endpoint: Endpoint,
+    options: &GrpcTransportOptions,
 ) -> Result<Channel, tonic::transport::Error> {
-    connect_channel_with_bootstrap(endpoint, None).await
+    connect_channel_with_options(endpoint, options, None).await
 }
 
-pub(crate) async fn connect_channel_with_bootstrap(
+pub(crate) async fn connect_channel_with_options(
     endpoint: Endpoint,
+    _options: &GrpcTransportOptions,
     bootstrap_dns: Option<Vec<std::net::SocketAddr>>,
 ) -> Result<Channel, tonic::transport::Error> {
     let tcp_nodelay = endpoint.get_tcp_nodelay();
@@ -333,8 +485,8 @@ pub(crate) async fn connect_channel_with_bootstrap(
             let tcp_keepalive = tcp_keepalive;
             let tcp_keepalive_interval = tcp_keepalive_interval;
             let tcp_keepalive_retries = tcp_keepalive_retries;
-
             let bootstrap_dns = bootstrap_dns.clone();
+
             async move {
                 let host = uri.host().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "grpc endpoint missing host")
@@ -541,6 +693,23 @@ mod tests {
         assert!(!default_opts.keep_alive);
         assert_eq!(default_opts.effective_keep_alive_interval(), None);
         assert_eq!(default_opts.max_idle_timeout, None);
+
+        let grpc_opts = GrpcTransportOptions::from_grpc_options(&None);
+        assert!(grpc_opts.keep_alive);
+        assert_eq!(
+            grpc_opts.initial_stream_window_size,
+            Some(DEFAULT_GRPC_STREAM_WINDOW)
+        );
+        assert_eq!(
+            grpc_opts.initial_connection_window_size,
+            Some(DEFAULT_GRPC_CONN_WINDOW)
+        );
+        assert_eq!(grpc_opts.max_frame_size, Some(DEFAULT_GRPC_MAX_FRAME_SIZE));
+        assert_eq!(
+            grpc_opts.max_concurrent_streams,
+            Some(DEFAULT_GRPC_MAX_CONCURRENT_STREAMS)
+        );
+        assert_eq!(grpc_opts.connections, 2);
 
         let mut map = HashMap::new();
         map.insert("keep_alive".to_string(), toml::Value::Boolean(true));

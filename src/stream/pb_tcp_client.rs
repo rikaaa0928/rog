@@ -76,7 +76,7 @@ async fn read_payload(
     }
 
     if encrypt {
-        payload = decrypt_bytes(&payload, pw)?;
+        payload = decrypt_bytes(&payload, pw)?.into();
     }
 
     let to_copy = buf.len().min(payload.len());
@@ -111,7 +111,7 @@ impl RunWriteHalf for PbTcpClientWriteHalf {
             buf.to_vec()
         };
         let req = StreamReq {
-            payload: Some(payload),
+            payload: Some(payload.into()),
             ..Default::default()
         };
         let mut w = self.writer.lock().await;
@@ -169,7 +169,7 @@ impl RunStream for PbTcpClientRunStream {
             buf.to_vec()
         };
         let req = StreamReq {
-            payload: Some(payload),
+            payload: Some(payload.into()),
             ..Default::default()
         };
         let mut w = self.writer.lock().await;

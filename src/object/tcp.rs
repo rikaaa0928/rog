@@ -1,6 +1,7 @@
 use crate::consts::TCP_IO_BUFFER_SIZE;
 use crate::def::RunStream;
 use crate::util::RunAddr;
+use bytes::Bytes;
 use log::debug;
 use proxy_observe::ObserveConnection;
 use std::io::Result;
@@ -39,9 +40,10 @@ pub async fn handle_tcp_connection(
     let cancel_token = CancellationToken::new();
 
     if let Some(c) = cache {
-        client_w.write(c.as_slice()).await?;
+        let len = c.len() as u64;
+        client_w.write_bytes(Bytes::from(c)).await?;
         if let Some(observe) = &observe {
-            observe.add_tx(c.len() as u64);
+            observe.add_tx(len);
         }
     }
 
@@ -49,29 +51,29 @@ pub async fn handle_tcp_connection(
     let token_reader = cancel_token.clone();
     let observe_tx = observe.clone();
     let s2c = tokio::spawn(async move {
-        let mut buf = vec![0u8; TCP_IO_BUFFER_SIZE];
         let mut cancel_peer = true;
         loop {
             select! {
-                tn = server_r.read(&mut buf) => {
-                    match tn {
+                chunk = server_r.read_bytes(TCP_IO_BUFFER_SIZE) => {
+                    match chunk {
                         Err(e) => {
                             debug!("Reader task s2c error: {:?}", e);
                             break;
                         }
-                        Ok(0) => {
-                            debug!("Reader task s2c: r.read() returned 0 (EOF)");
+                        Ok(data) if data.is_empty() => {
+                            debug!("Reader task s2c: EOF");
                             let _ = client_w.shutdown().await;
                             cancel_peer = false;
                             break;
                         }
-                        Ok(n) => {
-                            if let Err(e) = client_w.write(&buf[..n]).await {
-                                debug!("Reader task s2c: w.write() error: {:?}", e);
+                        Ok(data) => {
+                            let n = data.len() as u64;
+                            if let Err(e) = client_w.write_bytes(data).await {
+                                debug!("Reader task s2c: w.write_bytes() error: {:?}", e);
                                 break;
                             }
                             if let Some(observe) = &observe_tx {
-                                observe.add_tx(n as u64);
+                                observe.add_tx(n);
                             }
                         }
                     }
@@ -92,29 +94,29 @@ pub async fn handle_tcp_connection(
     let token_writer = cancel_token.clone();
     let observe_rx = observe.clone();
     let c2s = tokio::spawn(async move {
-        let mut buf = vec![0u8; TCP_IO_BUFFER_SIZE];
         let mut cancel_peer = true;
         loop {
             select! {
-                tn = client_r.read(&mut buf) => {
-                    match tn {
+                chunk = client_r.read_bytes(TCP_IO_BUFFER_SIZE) => {
+                    match chunk {
                         Err(e) => {
                             debug!("Writer task c2s error: {:?}", e);
                             break;
                         }
-                        Ok(0) => {
-                            debug!("Writer task c2s: r.read() returned 0 (EOF)");
+                        Ok(data) if data.is_empty() => {
+                            debug!("Writer task c2s: EOF");
                             let _ = server_w.shutdown().await;
                             cancel_peer = false;
                             break;
                         }
-                        Ok(n) => {
-                            if let Err(e) = server_w.write(&buf[..n]).await {
-                                debug!("Writer task c2s: w.write() error: {:?}", e);
+                        Ok(data) => {
+                            let n = data.len() as u64;
+                            if let Err(e) = server_w.write_bytes(data).await {
+                                debug!("Writer task c2s: w.write_bytes() error: {:?}", e);
                                 break;
                             }
                             if let Some(observe) = &observe_rx {
-                                observe.add_rx(n as u64);
+                                observe.add_rx(n);
                             }
                         }
                     }

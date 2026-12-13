@@ -1,14 +1,15 @@
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use std::any::Any;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use crate::consts::TCP_IO_BUFFER_SIZE;
 use crate::def::{
     RunReadHalf, RunStream, RunUdpReader, RunUdpWriter, RunWriteHalf, StreamInfo, UDPPacket,
 };
 use crate::util::h3_frame::{
-    LpmDecoder, decode_udp_packet_frame, encode_lpm_frame, encode_udp_packet_frame,
+    LpmDecoder, decode_udp_packet_frame, encode_lpm_frame_into, encode_udp_packet_frame,
 };
 
 pub enum ClientSendBodyInner {
@@ -85,11 +86,15 @@ impl ClientSendBody {
         }
     }
 
-    pub async fn send_lpm_payload(&mut self, payload: &[u8]) -> io::Result<()> {
+    pub async fn send_lpm_payload_with_scratch(
+        &mut self,
+        scratch: &mut BytesMut,
+        payload: &[u8],
+    ) -> io::Result<()> {
         if payload.is_empty() {
             return Ok(());
         }
-        let frame = encode_lpm_frame(payload);
+        let frame = encode_lpm_frame_into(scratch, payload);
         self.send_raw_bytes(frame).await
     }
 
@@ -162,27 +167,8 @@ impl Drop for ClientRecvBody {
                     }
                 } else if !*eof_reached
                     && let Some(mut s) = stream.take()
-                    && let Ok(handle) = tokio::runtime::Handle::try_current()
                 {
-                    handle.spawn(async move {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(1500),
-                            async move {
-                                let mut drained = 0usize;
-                                while let Ok(Some(mut buf)) = s.recv_data().await {
-                                    let len = buf.remaining();
-                                    buf.advance(len);
-                                    drained += len;
-                                    if drained > 64 * 1024 {
-                                        s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                                        return;
-                                    }
-                                }
-                                let _ = s.recv_trailers().await;
-                            },
-                        )
-                        .await;
-                    });
+                    s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
                 }
             }
             ClientRecvBody::H2 { body, .. } => {
@@ -192,13 +178,13 @@ impl Drop for ClientRecvBody {
                 {
                     handle.spawn(async move {
                         let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(1500),
+                            std::time::Duration::from_millis(200),
                             async move {
                                 let mut drained = 0usize;
                                 while let Some(Ok(chunk)) = stream.data().await {
                                     let _ = stream.flow_control().release_capacity(chunk.len());
                                     drained += chunk.len();
-                                    if drained > 64 * 1024 {
+                                    if drained > 16 * 1024 {
                                         break;
                                     }
                                 }
@@ -401,6 +387,28 @@ impl H3ClientReadHalf {
             current_frame: Bytes::new(),
         }
     }
+
+    async fn next_non_empty_frame(&mut self) -> io::Result<Option<Bytes>> {
+        loop {
+            if !self.current_frame.is_empty() {
+                return Ok(Some(std::mem::take(&mut self.current_frame)));
+            }
+            if let Some(frame) = self.decoder.next_frame()? {
+                if frame.is_empty() {
+                    continue;
+                }
+                return Ok(Some(frame));
+            }
+            match self.recv.recv_chunk().await? {
+                Some(chunk) => {
+                    if !chunk.is_empty() {
+                        self.decoder.push_bytes(chunk);
+                    }
+                }
+                None => return Ok(None),
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -425,29 +433,45 @@ impl RunReadHalf for H3ClientReadHalf {
             match self.recv.recv_chunk().await? {
                 Some(chunk) => {
                     if !chunk.is_empty() {
-                        self.decoder.push(&chunk);
+                        self.decoder.push_bytes(chunk);
                     }
                 }
                 None => return Ok(0),
             }
         }
     }
+
+    async fn read_bytes(&mut self, _max_len: usize) -> io::Result<Bytes> {
+        Ok(self.next_non_empty_frame().await?.unwrap_or_default())
+    }
 }
 
 pub struct H3ClientWriteHalf {
     send: ClientSendBody,
+    scratch: BytesMut,
 }
 
 impl H3ClientWriteHalf {
     pub fn new(send: ClientSendBody) -> Self {
-        Self { send }
+        Self {
+            send,
+            scratch: BytesMut::with_capacity(TCP_IO_BUFFER_SIZE + 5),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl RunWriteHalf for H3ClientWriteHalf {
     async fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.send.send_lpm_payload(buf).await
+        self.send
+            .send_lpm_payload_with_scratch(&mut self.scratch, buf)
+            .await
+    }
+
+    async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> {
+        self.send
+            .send_lpm_payload_with_scratch(&mut self.scratch, &data)
+            .await
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
@@ -571,7 +595,7 @@ impl RunUdpReader for H3UdpClientRunReader {
             match self.recv.recv_chunk().await? {
                 Some(chunk) => {
                     if !chunk.is_empty() {
-                        self.decoder.push(&chunk);
+                        self.decoder.push_bytes(chunk);
                     }
                 }
                 None => {

@@ -1,5 +1,6 @@
 use crate::def::{UDPMeta, UDPPacket};
 use crate::proto::v1::pb::{AddrInfo, RevUdpReq, RevUdpRes, UdpReq, UdpRes};
+use bytes::Bytes;
 
 pub mod pb {
     tonic::include_proto!("moe.rikaaa0928.rog");
@@ -12,12 +13,12 @@ impl TryInto<UDPPacket> for UdpReq {
     fn try_into(self) -> Result<UDPPacket, Self::Error> {
         Ok(UDPPacket {
             meta: UDPMeta {
-                dst_addr: self.dst_addr.unwrap(),
-                dst_port: self.dst_port.unwrap() as u16,
-                src_addr: self.src_addr.unwrap(),
-                src_port: self.src_port.unwrap() as u16,
+                dst_addr: self.dst_addr.ok_or(())?,
+                dst_port: self.dst_port.ok_or(())? as u16,
+                src_addr: self.src_addr.ok_or(())?,
+                src_port: self.src_port.ok_or(())? as u16,
             },
-            data: self.payload.unwrap(),
+            data: self.payload.unwrap_or_default().into(),
         })
     }
 }
@@ -26,7 +27,7 @@ impl UdpReq {
     pub(crate) fn from_packet(packet: UDPPacket, auth: String) -> UdpReq {
         UdpReq {
             auth,
-            payload: Some(packet.data),
+            payload: Some(Bytes::from(packet.data)),
             dst_addr: Some(packet.meta.dst_addr),
             dst_port: Some(packet.meta.dst_port as u32),
             src_addr: Some(packet.meta.src_addr),
@@ -41,12 +42,12 @@ impl TryInto<UDPPacket> for UdpRes {
     fn try_into(self) -> Result<UDPPacket, Self::Error> {
         Ok(UDPPacket {
             meta: UDPMeta {
-                dst_addr: self.dst_addr.unwrap(),
-                dst_port: self.dst_port.unwrap() as u16,
-                src_addr: self.src_addr.unwrap(),
-                src_port: self.src_port.unwrap() as u16,
+                dst_addr: self.dst_addr.ok_or(())?,
+                dst_port: self.dst_port.ok_or(())? as u16,
+                src_addr: self.src_addr.ok_or(())?,
+                src_port: self.src_port.ok_or(())? as u16,
             },
-            data: self.payload,
+            data: self.payload.into(),
         })
     }
 }
@@ -56,7 +57,7 @@ impl TryFrom<UDPPacket> for UdpRes {
 
     fn try_from(value: UDPPacket) -> Result<Self, Self::Error> {
         Ok(Self {
-            payload: value.data,
+            payload: Bytes::from(value.data),
             dst_addr: Some(value.meta.dst_addr),
             dst_port: Some(value.meta.dst_port as u32),
             src_addr: Some(value.meta.src_addr),
@@ -78,7 +79,7 @@ impl TryInto<UDPPacket> for RevUdpReq {
                 src_addr: info.src_addr,
                 src_port: info.src_port as u16,
             },
-            data: self.payload.unwrap_or_default(),
+            data: self.payload.unwrap_or_default().into(),
         })
     }
 }
@@ -87,7 +88,7 @@ impl RevUdpReq {
     pub fn from_packet(packet: UDPPacket, auth: String) -> Self {
         RevUdpReq {
             auth,
-            payload: Some(packet.data),
+            payload: Some(Bytes::from(packet.data)),
             addr_info: Some(AddrInfo {
                 dst_addr: packet.meta.dst_addr,
                 dst_port: packet.meta.dst_port as u32,
@@ -112,7 +113,7 @@ impl TryInto<UDPPacket> for RevUdpRes {
                 src_addr: info.src_addr,
                 src_port: info.src_port as u16,
             },
-            data: self.payload,
+            data: self.payload.into(),
         })
     }
 }
@@ -122,7 +123,7 @@ impl TryFrom<UDPPacket> for RevUdpRes {
 
     fn try_from(value: UDPPacket) -> Result<Self, Self::Error> {
         Ok(Self {
-            payload: value.data,
+            payload: Bytes::from(value.data),
             addr_info: Some(AddrInfo {
                 dst_addr: value.meta.dst_addr,
                 dst_port: value.meta.dst_port as u32,

@@ -20,12 +20,9 @@ use crate::util::h3_frame::{H3_RAW_STREAM_PATH, H3_RAW_UDP_PATH};
 use crate::util::parse_socket_addr;
 
 const DEFAULT_H3_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
-const DEFAULT_H3_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+const DEFAULT_H3_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 const DEFAULT_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
-const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 256;
-
-const LEGACY_GRPC_STREAM_PATH: &str = "/moe.rikaaa0928.rog.RogService/stream";
-const LEGACY_GRPC_UDP_PATH: &str = "/moe.rikaaa0928.rog.RogService/udp";
+const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 512;
 
 pub struct H3Listener {
     cfg: ObjectConfig,
@@ -82,8 +79,9 @@ impl H3Listener {
         .map_err(|e| io::Error::other(format!("failed to generate self-signed cert: {e}")))?;
 
         let cert_der = certified.cert.der().clone();
-        let key_der =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
         Ok((vec![cert_der], key_der))
     }
 
@@ -92,6 +90,8 @@ impl H3Listener {
         grpc_opts: &GrpcTransportOptions,
     ) -> io::Result<quinn::ServerConfig> {
         let (certs, key) = Self::load_or_generate_cert(options)?;
+        // Keep `ring` as the rustls CryptoProvider to stay cleanly cross-compilable without C/CMake aws-lc-sys.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -143,13 +143,12 @@ pub struct H3RunListener {
     auth: String,
 }
 
-fn classify_request_path(path: &str) -> Option<(bool, bool)> {
-    // Returns Some((is_udp, is_legacy_pb))
+#[inline]
+fn classify_request_path(path: &str) -> Option<bool> {
+    // Returns Some(is_udp)
     match path {
-        H3_RAW_STREAM_PATH => Some((false, false)),
-        LEGACY_GRPC_STREAM_PATH => Some((false, true)),
-        H3_RAW_UDP_PATH => Some((true, false)),
-        LEGACY_GRPC_UDP_PATH => Some((true, true)),
+        H3_RAW_STREAM_PATH => Some(false),
+        H3_RAW_UDP_PATH => Some(true),
         _ => None,
     }
 }
@@ -159,13 +158,13 @@ impl RunListener for H3Listener {
     async fn listen(&self, addr: &str) -> io::Result<Box<dyn RunAcceptor>> {
         let sock_addr = parse_socket_addr(addr)?;
         let grpc_opts = GrpcTransportOptions::from_options(&self.cfg.listener.options);
-        let channel_size = grpc_opts.stream_channel_size_or(64);
+        let channel_size = grpc_opts.stream_channel_size_or(256);
         let auth = self.cfg.listener.pw.clone().unwrap_or_default();
 
         let (tcp_tx, tcp_rx) = mpsc::channel(channel_size);
         let (udp_tx, udp_rx) = mpsc::channel(channel_size);
 
-        // 1. Bind TCP H2c listener (for raddy H3->H2c, Cloudflare H3->H2->raddy->H2c, and H2 fallback)
+        // 1. Bind TCP H2c listener (for raddy H3->H2c, H2->raddy->H2c, and direct H2/H2c)
         let tcp_listener = tokio::net::TcpListener::bind(sock_addr).await?;
         let actual_addr = tcp_listener.local_addr()?;
         info!("H3 listener bound TCP (H2c) on {}", actual_addr);
@@ -245,8 +244,7 @@ impl RunListener for H3Listener {
                             }
                         };
 
-                        let path = req.uri().path().to_string();
-                        let Some((is_udp, legacy_pb)) = classify_request_path(&path) else {
+                        let Some(is_udp) = classify_request_path(req.uri().path()) else {
                             let resp = http::Response::builder().status(404).body(()).unwrap();
                             let _ = respond.send_response(resp, true);
                             continue;
@@ -271,18 +269,13 @@ impl RunListener for H3Listener {
                             let r = H3UdpServerReadHalf::new(
                                 ServerRecvBody::new_h2(recv_stream),
                                 auth.clone(),
-                                legacy_pb,
                             );
-                            let w = H3UdpServerWriteHalf::new(
-                                ServerSendBody::new_h2(send_stream),
-                                legacy_pb,
-                            );
+                            let w = H3UdpServerWriteHalf::new(ServerSendBody::new_h2(send_stream));
                             let _ = udp_tx.send(((r, w), peer_addr)).await;
                         } else {
                             let stream = H3ServerRunStream::new(
                                 ServerRecvBody::new_h2(recv_stream),
                                 ServerSendBody::new_h2(send_stream),
-                                legacy_pb,
                             );
                             let _ = tcp_tx.send((stream, peer_addr)).await;
                         }
@@ -348,9 +341,8 @@ impl RunListener for H3Listener {
                                                 }
                                             };
 
-                                            let path = req.uri().path().to_string();
-                                            let Some((is_udp, legacy_pb)) =
-                                                classify_request_path(&path)
+                                            let Some(is_udp) =
+                                                classify_request_path(req.uri().path())
                                             else {
                                                 let resp = http::Response::builder()
                                                     .status(404)
@@ -382,18 +374,15 @@ impl RunListener for H3Listener {
                                                 let r = H3UdpServerReadHalf::new(
                                                     ServerRecvBody::new_h3(recv_half),
                                                     auth,
-                                                    legacy_pb,
                                                 );
                                                 let w = H3UdpServerWriteHalf::new(
                                                     ServerSendBody::new_h3(send_half),
-                                                    legacy_pb,
                                                 );
                                                 let _ = udp_tx.send(((r, w), peer_addr)).await;
                                             } else {
                                                 let run_stream = H3ServerRunStream::new(
                                                     ServerRecvBody::new_h3(recv_half),
                                                     ServerSendBody::new_h3(send_half),
-                                                    legacy_pb,
                                                 );
                                                 let _ = tcp_tx.send((run_stream, peer_addr)).await;
                                             }

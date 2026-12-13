@@ -1,17 +1,16 @@
-use bytes::{Buf, Bytes};
-use prost::Message;
+use bytes::{Buf, Bytes, BytesMut};
 use std::any::Any;
 use std::io::{self, ErrorKind};
 use tokio::sync::Mutex;
 
+use crate::consts::TCP_IO_BUFFER_SIZE;
 use crate::def::{
     RunReadHalf, RunStream, RunUdpReader, RunUdpWriter, RunWriteHalf, StreamInfo, UDPPacket,
 };
-use crate::proto::v1::pb::{StreamReq, StreamRes, UdpReq, UdpRes};
 use crate::util::RunAddr;
 use crate::util::h3_frame::{
     LpmDecoder, decode_tcp_handshake_frame, decode_udp_handshake_frame, decode_udp_packet_frame,
-    encode_lpm_frame, encode_udp_packet_frame,
+    encode_lpm_frame_into, encode_udp_packet_frame,
 };
 
 pub enum ServerSendBodyInner {
@@ -21,6 +20,7 @@ pub enum ServerSendBodyInner {
 
 pub struct ServerSendBody {
     inner: Option<ServerSendBodyInner>,
+    errored: bool,
 }
 
 fn build_grpc_ok_trailers() -> http::HeaderMap {
@@ -33,12 +33,14 @@ impl ServerSendBody {
     pub fn new_h3(stream: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>) -> Self {
         Self {
             inner: Some(ServerSendBodyInner::H3(stream)),
+            errored: false,
         }
     }
 
     pub fn new_h2(stream: h2::SendStream<Bytes>) -> Self {
         Self {
             inner: Some(ServerSendBodyInner::H2(stream)),
+            errored: false,
         }
     }
 
@@ -48,6 +50,7 @@ impl ServerSendBody {
         }
         match self.inner.as_mut() {
             Some(ServerSendBodyInner::H3(stream)) => stream.send_data(data).await.map_err(|e| {
+                self.errored = true;
                 io::Error::new(ErrorKind::BrokenPipe, format!("h3 server send error: {e}"))
             }),
             Some(ServerSendBodyInner::H2(stream)) => {
@@ -58,6 +61,7 @@ impl ServerSendBody {
                         Some(Ok(cap)) => {
                             let chunk = data.split_to(want.min(cap));
                             stream.send_data(chunk, false).map_err(|e| {
+                                self.errored = true;
                                 io::Error::new(
                                     ErrorKind::BrokenPipe,
                                     format!("h2 server send error: {e}"),
@@ -65,12 +69,14 @@ impl ServerSendBody {
                             })?;
                         }
                         Some(Err(e)) => {
+                            self.errored = true;
                             return Err(io::Error::new(
                                 ErrorKind::BrokenPipe,
                                 format!("h2 server poll_capacity error: {e}"),
                             ));
                         }
                         None => {
+                            self.errored = true;
                             return Err(io::Error::new(
                                 ErrorKind::BrokenPipe,
                                 "h2 server send stream closed",
@@ -87,11 +93,15 @@ impl ServerSendBody {
         }
     }
 
-    pub async fn send_lpm_payload(&mut self, payload: &[u8]) -> io::Result<()> {
+    pub async fn send_lpm_payload_with_scratch(
+        &mut self,
+        scratch: &mut BytesMut,
+        payload: &[u8],
+    ) -> io::Result<()> {
         if payload.is_empty() {
             return Ok(());
         }
-        let frame = encode_lpm_frame(payload);
+        let frame = encode_lpm_frame_into(scratch, payload);
         self.send_raw_bytes(frame).await
     }
 
@@ -115,18 +125,29 @@ impl ServerSendBody {
 impl Drop for ServerSendBody {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            let trailers = build_grpc_ok_trailers();
-            match inner {
-                ServerSendBodyInner::H3(mut stream) => {
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let _ = stream.send_trailers(trailers).await;
-                            let _ = stream.finish().await;
-                        });
+            if self.errored {
+                match inner {
+                    ServerSendBodyInner::H3(mut stream) => {
+                        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    }
+                    ServerSendBodyInner::H2(mut stream) => {
+                        stream.send_reset(h2::Reason::CANCEL);
                     }
                 }
-                ServerSendBodyInner::H2(mut stream) => {
-                    let _ = stream.send_trailers(trailers);
+            } else {
+                let trailers = build_grpc_ok_trailers();
+                match inner {
+                    ServerSendBodyInner::H3(mut stream) => {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = stream.send_trailers(trailers).await;
+                                let _ = stream.finish().await;
+                            });
+                        }
+                    }
+                    ServerSendBodyInner::H2(mut stream) => {
+                        let _ = stream.send_trailers(trailers);
+                    }
                 }
             }
         }
@@ -190,18 +211,33 @@ impl ServerRecvBody {
 
 impl Drop for ServerRecvBody {
     fn drop(&mut self) {
-        if let Some(ServerRecvBodyInner::H2(mut stream)) = self.inner.take()
-            && !stream.is_end_stream()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-                    while let Some(Ok(chunk)) = stream.data().await {
-                        let _ = stream.flow_control().release_capacity(chunk.len());
-                    }
-                })
-                .await;
-            });
+        match self.inner.take() {
+            Some(ServerRecvBodyInner::H3(mut stream)) => {
+                stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            }
+            Some(ServerRecvBodyInner::H2(mut stream)) => {
+                if !stream.is_end_stream()
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    handle.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(200),
+                            async move {
+                                let mut drained = 0usize;
+                                while let Some(Ok(chunk)) = stream.data().await {
+                                    let _ = stream.flow_control().release_capacity(chunk.len());
+                                    drained += chunk.len();
+                                    if drained > 16 * 1024 {
+                                        break;
+                                    }
+                                }
+                            },
+                        )
+                        .await;
+                    });
+                }
+            }
+            None => {}
         }
     }
 }
@@ -210,16 +246,14 @@ pub struct H3ServerReadHalf {
     recv: ServerRecvBody,
     decoder: LpmDecoder,
     current_frame: Bytes,
-    legacy_pb: bool,
 }
 
 impl H3ServerReadHalf {
-    pub fn new(recv: ServerRecvBody, legacy_pb: bool) -> Self {
+    pub fn new(recv: ServerRecvBody) -> Self {
         Self {
             recv,
             decoder: LpmDecoder::new(),
             current_frame: Bytes::new(),
-            legacy_pb,
         }
     }
 
@@ -231,10 +265,22 @@ impl H3ServerReadHalf {
             match self.recv.recv_chunk().await? {
                 Some(chunk) => {
                     if !chunk.is_empty() {
-                        self.decoder.push(&chunk);
+                        self.decoder.push_bytes(chunk);
                     }
                 }
                 None => return Ok(None),
+            }
+        }
+    }
+
+    async fn next_non_empty_frame(&mut self) -> io::Result<Option<Bytes>> {
+        loop {
+            if !self.current_frame.is_empty() {
+                return Ok(Some(std::mem::take(&mut self.current_frame)));
+            }
+            match self.read_next_lpm_frame().await? {
+                Some(frame) if frame.is_empty() => continue,
+                other => return Ok(other),
             }
         }
     }
@@ -253,48 +299,47 @@ impl RunReadHalf for H3ServerReadHalf {
 
             match self.read_next_lpm_frame().await? {
                 Some(frame) => {
-                    let payload = if self.legacy_pb {
-                        let req = StreamReq::decode(frame).map_err(|e| {
-                            io::Error::new(ErrorKind::InvalidData, format!("pb decode: {e}"))
-                        })?;
-                        Bytes::from(req.payload.unwrap_or_default())
-                    } else {
-                        frame
-                    };
-                    if payload.is_empty() {
+                    if frame.is_empty() {
                         continue;
                     }
-                    self.current_frame = payload;
+                    self.current_frame = frame;
                 }
                 None => return Ok(0),
             }
         }
     }
+
+    async fn read_bytes(&mut self, _max_len: usize) -> io::Result<Bytes> {
+        Ok(self.next_non_empty_frame().await?.unwrap_or_default())
+    }
 }
 
 pub struct H3ServerWriteHalf {
     send: ServerSendBody,
-    legacy_pb: bool,
+    scratch: BytesMut,
 }
 
 impl H3ServerWriteHalf {
-    pub fn new(send: ServerSendBody, legacy_pb: bool) -> Self {
-        Self { send, legacy_pb }
+    pub fn new(send: ServerSendBody) -> Self {
+        Self {
+            send,
+            scratch: BytesMut::with_capacity(TCP_IO_BUFFER_SIZE + 5),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl RunWriteHalf for H3ServerWriteHalf {
     async fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        if self.legacy_pb {
-            let res = StreamRes {
-                payload: buf.to_vec(),
-            };
-            let encoded = res.encode_to_vec();
-            self.send.send_lpm_payload(&encoded).await
-        } else {
-            self.send.send_lpm_payload(buf).await
-        }
+        self.send
+            .send_lpm_payload_with_scratch(&mut self.scratch, buf)
+            .await
+    }
+
+    async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> {
+        self.send
+            .send_lpm_payload_with_scratch(&mut self.scratch, &data)
+            .await
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
@@ -306,16 +351,14 @@ pub struct H3ServerRunStream {
     read_half: H3ServerReadHalf,
     write_half: H3ServerWriteHalf,
     info: StreamInfo,
-    legacy_pb: bool,
 }
 
 impl H3ServerRunStream {
-    pub fn new(recv: ServerRecvBody, send: ServerSendBody, legacy_pb: bool) -> Self {
+    pub fn new(recv: ServerRecvBody, send: ServerSendBody) -> Self {
         Self {
-            read_half: H3ServerReadHalf::new(recv, legacy_pb),
-            write_half: H3ServerWriteHalf::new(send, legacy_pb),
+            read_half: H3ServerReadHalf::new(recv),
+            write_half: H3ServerWriteHalf::new(send),
             info: StreamInfo::default(),
-            legacy_pb,
         }
     }
 
@@ -326,21 +369,8 @@ impl H3ServerRunStream {
                 "EOF before H3 TCP handshake frame",
             )
         })?;
-        if self.legacy_pb {
-            let req = StreamReq::decode(frame).map_err(|e| {
-                io::Error::new(ErrorKind::InvalidData, format!("pb handshake decode: {e}"))
-            })?;
-            let addr = RunAddr {
-                addr: req.dst_addr.unwrap_or_default(),
-                port: req.dst_port.unwrap_or(0) as u16,
-                udp: false,
-            };
-            let initial = req.payload.filter(|p| !p.is_empty());
-            Ok((addr, req.auth, initial))
-        } else {
-            let (auth, addr, initial_payload) = decode_tcp_handshake_frame(frame)?;
-            Ok((addr, auth, initial_payload))
-        }
+        let (auth, addr, initial_payload) = decode_tcp_handshake_frame(frame)?;
+        Ok((addr, auth, initial_payload))
     }
 }
 
@@ -374,7 +404,6 @@ impl RunStream for H3ServerRunStream {
 struct ServerUdpWriteState {
     send: ServerSendBody,
     last_dst: Option<(String, u16)>,
-    legacy_pb: bool,
 }
 
 pub struct H3UdpServerWriteHalf {
@@ -382,12 +411,11 @@ pub struct H3UdpServerWriteHalf {
 }
 
 impl H3UdpServerWriteHalf {
-    pub fn new(send: ServerSendBody, legacy_pb: bool) -> Self {
+    pub fn new(send: ServerSendBody) -> Self {
         Self {
             state: Mutex::new(ServerUdpWriteState {
                 send,
                 last_dst: None,
-                legacy_pb,
             }),
         }
     }
@@ -397,21 +425,13 @@ impl H3UdpServerWriteHalf {
 impl RunUdpWriter for H3UdpServerWriteHalf {
     async fn write(&self, packet: UDPPacket) -> io::Result<()> {
         let mut guard = self.state.lock().await;
-        if guard.legacy_pb {
-            let res: UdpRes = packet
-                .try_into()
-                .map_err(|_| io::Error::other("UdpRes conversion failed"))?;
-            let encoded = res.encode_to_vec();
-            guard.send.send_lpm_payload(&encoded).await
-        } else {
-            let frame = encode_udp_packet_frame(
-                &packet.meta.dst_addr,
-                packet.meta.dst_port,
-                &mut guard.last_dst,
-                &packet.data,
-            )?;
-            guard.send.send_raw_bytes(frame).await
-        }
+        let frame = encode_udp_packet_frame(
+            &packet.meta.dst_addr,
+            packet.meta.dst_port,
+            &mut guard.last_dst,
+            &packet.data,
+        )?;
+        guard.send.send_raw_bytes(frame).await
     }
 }
 
@@ -421,18 +441,16 @@ pub struct H3UdpServerReadHalf {
     expected_auth: String,
     src_endpoint: Option<(String, u16)>,
     last_dst: Option<(String, u16)>,
-    legacy_pb: bool,
 }
 
 impl H3UdpServerReadHalf {
-    pub fn new(recv: ServerRecvBody, expected_auth: String, legacy_pb: bool) -> Self {
+    pub fn new(recv: ServerRecvBody, expected_auth: String) -> Self {
         Self {
             recv,
             decoder: LpmDecoder::new(),
             expected_auth,
             src_endpoint: None,
             last_dst: None,
-            legacy_pb,
         }
     }
 
@@ -444,7 +462,7 @@ impl H3UdpServerReadHalf {
             match self.recv.recv_chunk().await? {
                 Some(chunk) => {
                     if !chunk.is_empty() {
-                        self.decoder.push(&chunk);
+                        self.decoder.push_bytes(chunk);
                     }
                 }
                 None => {
@@ -461,22 +479,6 @@ impl H3UdpServerReadHalf {
 #[async_trait::async_trait]
 impl RunUdpReader for H3UdpServerReadHalf {
     async fn read(&mut self) -> io::Result<UDPPacket> {
-        if self.legacy_pb {
-            let frame = self.read_next_lpm_frame().await?;
-            let req = UdpReq::decode(frame).map_err(|e| {
-                io::Error::new(ErrorKind::InvalidData, format!("UdpReq decode: {e}"))
-            })?;
-            if req.auth != self.expected_auth {
-                return Err(io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "invalid legacy UDP auth",
-                ));
-            }
-            return req
-                .try_into()
-                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid UdpReq fields"));
-        }
-
         if self.src_endpoint.is_none() {
             let hs_frame = self.read_next_lpm_frame().await?;
             let (auth, src_host, src_port) = decode_udp_handshake_frame(hs_frame)?;

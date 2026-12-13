@@ -33,7 +33,7 @@ async fn handle_manage_req(
 ) -> Result<(), ()> {
     if req.udp.unwrap() == 0 {
         // tcp
-        let (stx, srx) = mpsc::channel::<RevStreamReq>(grpc_options.stream_channel_size_or(8));
+        let (stx, srx) = mpsc::channel::<RevStreamReq>(grpc_options.stream_channel_size_or(16));
         let srx = tokio_stream::wrappers::ReceiverStream::new(srx);
         let srx = Request::new(srx);
 
@@ -53,7 +53,7 @@ async fn handle_manage_req(
         match client.stream(srx).await {
             Ok(stream) => {
                 let stream = stream.into_inner();
-                let mut new_stream = RevGrpcClientRunStream::new(Arc::new(Mutex::new(stream)), stx);
+                let mut new_stream = RevGrpcClientRunStream::new(stream, stx);
                 let addr_info = req.addr_info.clone().unwrap();
                 new_stream.set_info(&mut |x| {
                     x.protocol_name = "rev_grpc".to_owned();
@@ -76,7 +76,7 @@ async fn handle_manage_req(
     } else {
         // udp
         let conn_id = req.conn_id.clone().unwrap_or_default();
-        let (utx, urx) = mpsc::channel::<RevUdpReq>(grpc_options.stream_channel_size_or(8));
+        let (utx, urx) = mpsc::channel::<RevUdpReq>(grpc_options.stream_channel_size_or(16));
         let urx = tokio_stream::wrappers::ReceiverStream::new(urx);
         let urx = Request::new(urx);
 
@@ -133,21 +133,21 @@ pub struct RevGrpcRunListener {
 #[async_trait::async_trait]
 impl RunListener for RevGrpcListener {
     async fn listen(&self, addr: &str) -> std::io::Result<Box<dyn RunAcceptor>> {
-        let grpc_options = GrpcTransportOptions::from_options(&self.cfg.listener.options);
+        let grpc_options = GrpcTransportOptions::from_grpc_options(&self.cfg.listener.options);
         let endpoint = Endpoint::new(addr.to_string())
-            .map_err(|e| io::Error::other("rev grpc endpoint new error"))?;
+            .map_err(|_| io::Error::other("rev grpc endpoint new error"))?;
         let endpoint = configure_endpoint(endpoint, &grpc_options);
 
-        let channel_size = grpc_options.stream_channel_size_or(8);
+        let channel_size = grpc_options.stream_channel_size_or(16);
         let (tx, rx) = mpsc::channel(channel_size);
         let (utx, urx) = mpsc::channel(channel_size);
-        let auth = self.cfg.listener.pw.clone().unwrap();
+        let auth = self.cfg.listener.pw.clone().unwrap_or_default();
         let tag = self.cfg.listener.name.clone();
         spawn(async move {
             loop {
                 let channel;
                 loop {
-                    let t = connect_channel_without_proxy(endpoint.clone()).await;
+                    let t = connect_channel_without_proxy(endpoint.clone(), &grpc_options).await;
                     match t {
                         Ok(c) => {
                             debug!("rev grpc server endpoint connected");
@@ -161,7 +161,7 @@ impl RunListener for RevGrpcListener {
                     }
                 }
                 let (mtx, mrx) =
-                    mpsc::channel::<ManagerReq>(grpc_options.stream_channel_size_or(8));
+                    mpsc::channel::<ManagerReq>(grpc_options.stream_channel_size_or(16));
                 let mrx = tokio_stream::wrappers::ReceiverStream::new(mrx);
                 let mrx = Request::new(mrx);
 
