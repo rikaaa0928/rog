@@ -1,4 +1,5 @@
 use bytes::{Buf, Bytes, BytesMut};
+use prost::Message;
 use std::any::Any;
 use std::io::{self, ErrorKind};
 use tokio::sync::Mutex;
@@ -7,6 +8,7 @@ use crate::consts::TCP_IO_BUFFER_SIZE;
 use crate::def::{
     RunReadHalf, RunStream, RunUdpReader, RunUdpWriter, RunWriteHalf, StreamInfo, UDPPacket,
 };
+use crate::proto::v1::pb::{StreamReq, StreamRes, UdpReq, UdpRes};
 use crate::util::RunAddr;
 use crate::util::h3_frame::{
     LpmDecoder, decode_tcp_handshake_frame, decode_udp_handshake_frame, decode_udp_packet_frame,
@@ -246,14 +248,16 @@ pub struct H3ServerReadHalf {
     recv: ServerRecvBody,
     decoder: LpmDecoder,
     current_frame: Bytes,
+    legacy_pb: bool,
 }
 
 impl H3ServerReadHalf {
-    pub fn new(recv: ServerRecvBody) -> Self {
+    pub fn new(recv: ServerRecvBody, legacy_pb: bool) -> Self {
         Self {
             recv,
             decoder: LpmDecoder::new(),
             current_frame: Bytes::new(),
+            legacy_pb,
         }
     }
 
@@ -273,14 +277,32 @@ impl H3ServerReadHalf {
         }
     }
 
+    #[inline]
+    fn decode_payload(&self, frame: Bytes) -> io::Result<Bytes> {
+        if self.legacy_pb {
+            let req = StreamReq::decode(frame).map_err(|e| {
+                io::Error::new(ErrorKind::InvalidData, format!("pb decode: {e}"))
+            })?;
+            Ok(req.payload.unwrap_or_default())
+        } else {
+            Ok(frame)
+        }
+    }
+
     async fn next_non_empty_frame(&mut self) -> io::Result<Option<Bytes>> {
         loop {
             if !self.current_frame.is_empty() {
                 return Ok(Some(std::mem::take(&mut self.current_frame)));
             }
             match self.read_next_lpm_frame().await? {
-                Some(frame) if frame.is_empty() => continue,
-                other => return Ok(other),
+                Some(frame) => {
+                    let payload = self.decode_payload(frame)?;
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(payload));
+                }
+                None => return Ok(None),
             }
         }
     }
@@ -299,10 +321,11 @@ impl RunReadHalf for H3ServerReadHalf {
 
             match self.read_next_lpm_frame().await? {
                 Some(frame) => {
-                    if frame.is_empty() {
+                    let payload = self.decode_payload(frame)?;
+                    if payload.is_empty() {
                         continue;
                     }
-                    self.current_frame = frame;
+                    self.current_frame = payload;
                 }
                 None => return Ok(0),
             }
@@ -317,13 +340,15 @@ impl RunReadHalf for H3ServerReadHalf {
 pub struct H3ServerWriteHalf {
     send: ServerSendBody,
     scratch: BytesMut,
+    legacy_pb: bool,
 }
 
 impl H3ServerWriteHalf {
-    pub fn new(send: ServerSendBody) -> Self {
+    pub fn new(send: ServerSendBody, legacy_pb: bool) -> Self {
         Self {
             send,
             scratch: BytesMut::with_capacity(TCP_IO_BUFFER_SIZE + 5),
+            legacy_pb,
         }
     }
 }
@@ -331,15 +356,33 @@ impl H3ServerWriteHalf {
 #[async_trait::async_trait]
 impl RunWriteHalf for H3ServerWriteHalf {
     async fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.send
-            .send_lpm_payload_with_scratch(&mut self.scratch, buf)
-            .await
+        if self.legacy_pb {
+            let res = StreamRes {
+                payload: Bytes::copy_from_slice(buf),
+            };
+            let encoded = res.encode_to_vec();
+            self.send
+                .send_lpm_payload_with_scratch(&mut self.scratch, &encoded)
+                .await
+        } else {
+            self.send
+                .send_lpm_payload_with_scratch(&mut self.scratch, buf)
+                .await
+        }
     }
 
     async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> {
-        self.send
-            .send_lpm_payload_with_scratch(&mut self.scratch, &data)
-            .await
+        if self.legacy_pb {
+            let res = StreamRes { payload: data };
+            let encoded = res.encode_to_vec();
+            self.send
+                .send_lpm_payload_with_scratch(&mut self.scratch, &encoded)
+                .await
+        } else {
+            self.send
+                .send_lpm_payload_with_scratch(&mut self.scratch, &data)
+                .await
+        }
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
@@ -351,14 +394,16 @@ pub struct H3ServerRunStream {
     read_half: H3ServerReadHalf,
     write_half: H3ServerWriteHalf,
     info: StreamInfo,
+    legacy_pb: bool,
 }
 
 impl H3ServerRunStream {
-    pub fn new(recv: ServerRecvBody, send: ServerSendBody) -> Self {
+    pub fn new(recv: ServerRecvBody, send: ServerSendBody, legacy_pb: bool) -> Self {
         Self {
-            read_half: H3ServerReadHalf::new(recv),
-            write_half: H3ServerWriteHalf::new(send),
+            read_half: H3ServerReadHalf::new(recv, legacy_pb),
+            write_half: H3ServerWriteHalf::new(send, legacy_pb),
             info: StreamInfo::default(),
+            legacy_pb,
         }
     }
 
@@ -369,8 +414,24 @@ impl H3ServerRunStream {
                 "EOF before H3 TCP handshake frame",
             )
         })?;
-        let (auth, addr, initial_payload) = decode_tcp_handshake_frame(frame)?;
-        Ok((addr, auth, initial_payload))
+        if self.legacy_pb {
+            let req = StreamReq::decode(frame).map_err(|e| {
+                io::Error::new(ErrorKind::InvalidData, format!("pb handshake decode: {e}"))
+            })?;
+            let addr = RunAddr {
+                addr: req.dst_addr.unwrap_or_default(),
+                port: req.dst_port.unwrap_or(0) as u16,
+                udp: false,
+            };
+            let initial = req
+                .payload
+                .filter(|p| !p.is_empty())
+                .map(|p| p.to_vec());
+            Ok((addr, req.auth, initial))
+        } else {
+            let (auth, addr, initial_payload) = decode_tcp_handshake_frame(frame)?;
+            Ok((addr, auth, initial_payload))
+        }
     }
 }
 
@@ -404,6 +465,8 @@ impl RunStream for H3ServerRunStream {
 struct ServerUdpWriteState {
     send: ServerSendBody,
     last_dst: Option<(String, u16)>,
+    scratch: BytesMut,
+    legacy_pb: bool,
 }
 
 pub struct H3UdpServerWriteHalf {
@@ -411,11 +474,13 @@ pub struct H3UdpServerWriteHalf {
 }
 
 impl H3UdpServerWriteHalf {
-    pub fn new(send: ServerSendBody) -> Self {
+    pub fn new(send: ServerSendBody, legacy_pb: bool) -> Self {
         Self {
             state: Mutex::new(ServerUdpWriteState {
                 send,
                 last_dst: None,
+                scratch: BytesMut::with_capacity(4096),
+                legacy_pb,
             }),
         }
     }
@@ -425,13 +490,26 @@ impl H3UdpServerWriteHalf {
 impl RunUdpWriter for H3UdpServerWriteHalf {
     async fn write(&self, packet: UDPPacket) -> io::Result<()> {
         let mut guard = self.state.lock().await;
-        let frame = encode_udp_packet_frame(
-            &packet.meta.dst_addr,
-            packet.meta.dst_port,
-            &mut guard.last_dst,
-            &packet.data,
-        )?;
-        guard.send.send_raw_bytes(frame).await
+        if guard.legacy_pb {
+            let res: UdpRes = packet
+                .try_into()
+                .map_err(|_| io::Error::other("UdpRes conversion failed"))?;
+            let encoded = res.encode_to_vec();
+            let ServerUdpWriteState {
+                ref mut send,
+                ref mut scratch,
+                ..
+            } = *guard;
+            send.send_lpm_payload_with_scratch(scratch, &encoded).await
+        } else {
+            let frame = encode_udp_packet_frame(
+                &packet.meta.dst_addr,
+                packet.meta.dst_port,
+                &mut guard.last_dst,
+                &packet.data,
+            )?;
+            guard.send.send_raw_bytes(frame).await
+        }
     }
 }
 
@@ -441,16 +519,18 @@ pub struct H3UdpServerReadHalf {
     expected_auth: String,
     src_endpoint: Option<(String, u16)>,
     last_dst: Option<(String, u16)>,
+    legacy_pb: bool,
 }
 
 impl H3UdpServerReadHalf {
-    pub fn new(recv: ServerRecvBody, expected_auth: String) -> Self {
+    pub fn new(recv: ServerRecvBody, expected_auth: String, legacy_pb: bool) -> Self {
         Self {
             recv,
             decoder: LpmDecoder::new(),
             expected_auth,
             src_endpoint: None,
             last_dst: None,
+            legacy_pb,
         }
     }
 
@@ -479,6 +559,22 @@ impl H3UdpServerReadHalf {
 #[async_trait::async_trait]
 impl RunUdpReader for H3UdpServerReadHalf {
     async fn read(&mut self) -> io::Result<UDPPacket> {
+        if self.legacy_pb {
+            let frame = self.read_next_lpm_frame().await?;
+            let req = UdpReq::decode(frame).map_err(|e| {
+                io::Error::new(ErrorKind::InvalidData, format!("UdpReq decode: {e}"))
+            })?;
+            if req.auth != self.expected_auth {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "invalid legacy UDP auth",
+                ));
+            }
+            return req
+                .try_into()
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid UdpReq fields"));
+        }
+
         if self.src_endpoint.is_none() {
             let hs_frame = self.read_next_lpm_frame().await?;
             let (auth, src_host, src_port) = decode_udp_handshake_frame(hs_frame)?;

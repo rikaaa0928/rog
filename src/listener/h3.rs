@@ -16,7 +16,9 @@ use crate::stream::h3_server::{
 };
 use crate::util::RunAddr;
 use crate::util::grpc_transport::GrpcTransportOptions;
-use crate::util::h3_frame::{H3_RAW_STREAM_PATH, H3_RAW_UDP_PATH};
+use crate::util::h3_frame::{
+    H3_RAW_STREAM_PATH, H3_RAW_UDP_PATH, LEGACY_GRPC_STREAM_PATH, LEGACY_GRPC_UDP_PATH,
+};
 use crate::util::parse_socket_addr;
 
 const DEFAULT_H3_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
@@ -144,11 +146,13 @@ pub struct H3RunListener {
 }
 
 #[inline]
-fn classify_request_path(path: &str) -> Option<bool> {
-    // Returns Some(is_udp)
+fn classify_request_path(path: &str) -> Option<(bool, bool)> {
+    // Returns Some((is_udp, legacy_pb))
     match path {
-        H3_RAW_STREAM_PATH => Some(false),
-        H3_RAW_UDP_PATH => Some(true),
+        H3_RAW_STREAM_PATH => Some((false, false)),
+        H3_RAW_UDP_PATH => Some((true, false)),
+        LEGACY_GRPC_STREAM_PATH => Some((false, true)),
+        LEGACY_GRPC_UDP_PATH => Some((true, true)),
         _ => None,
     }
 }
@@ -244,7 +248,7 @@ impl RunListener for H3Listener {
                             }
                         };
 
-                        let Some(is_udp) = classify_request_path(req.uri().path()) else {
+                        let Some((is_udp, legacy_pb)) = classify_request_path(req.uri().path()) else {
                             let resp = http::Response::builder().status(404).body(()).unwrap();
                             let _ = respond.send_response(resp, true);
                             continue;
@@ -269,13 +273,18 @@ impl RunListener for H3Listener {
                             let r = H3UdpServerReadHalf::new(
                                 ServerRecvBody::new_h2(recv_stream),
                                 auth.clone(),
+                                legacy_pb,
                             );
-                            let w = H3UdpServerWriteHalf::new(ServerSendBody::new_h2(send_stream));
+                            let w = H3UdpServerWriteHalf::new(
+                                ServerSendBody::new_h2(send_stream),
+                                legacy_pb,
+                            );
                             let _ = udp_tx.send(((r, w), peer_addr)).await;
                         } else {
                             let stream = H3ServerRunStream::new(
                                 ServerRecvBody::new_h2(recv_stream),
                                 ServerSendBody::new_h2(send_stream),
+                                legacy_pb,
                             );
                             let _ = tcp_tx.send((stream, peer_addr)).await;
                         }
@@ -341,7 +350,7 @@ impl RunListener for H3Listener {
                                                 }
                                             };
 
-                                            let Some(is_udp) =
+                                            let Some((is_udp, legacy_pb)) =
                                                 classify_request_path(req.uri().path())
                                             else {
                                                 let resp = http::Response::builder()
@@ -374,15 +383,18 @@ impl RunListener for H3Listener {
                                                 let r = H3UdpServerReadHalf::new(
                                                     ServerRecvBody::new_h3(recv_half),
                                                     auth,
+                                                    legacy_pb,
                                                 );
                                                 let w = H3UdpServerWriteHalf::new(
                                                     ServerSendBody::new_h3(send_half),
+                                                    legacy_pb,
                                                 );
                                                 let _ = udp_tx.send(((r, w), peer_addr)).await;
                                             } else {
                                                 let run_stream = H3ServerRunStream::new(
                                                     ServerRecvBody::new_h3(recv_half),
                                                     ServerSendBody::new_h3(send_half),
+                                                    legacy_pb,
                                                 );
                                                 let _ = tcp_tx.send((run_stream, peer_addr)).await;
                                             }
@@ -586,5 +598,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_h3_listener_accepts_legacy_grpc_client_tcp_and_udp() {
+        use crate::connector::grpc::GrpcRunConnector;
+
+        let listener_cfg = config::Listener {
+            name: "test-h3-legacy".to_string(),
+            proto: "h3".to_string(),
+            endpoint: "127.0.0.1:0".to_string(),
+            router: "default".to_string(),
+            user: None,
+            pw: Some("secret123".to_string()),
+            options: None,
+        };
+        let obj_cfg = ObjectConfig {
+            server_id: "test".to_string(),
+            listener: listener_cfg,
+            connector: HashMap::new(),
+        };
+
+        let probe_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+        let listen_addr = format!("127.0.0.1:{port}");
+
+        let h3_listener = H3Listener::new(obj_cfg);
+        let acceptor = Arc::new(h3_listener.listen(&listen_addr).await.unwrap());
+
+        let acc_clone = acceptor.clone();
+        tokio::spawn(async move {
+            while let Ok((acc_stream, _)) = acc_clone.accept().await {
+                let acc_inner = acc_clone.clone();
+                tokio::spawn(async move {
+                    match acc_stream {
+                        RunAccStream::TCPStream(mut s) => {
+                            let (addr, init) = acc_inner.handshake(s.as_mut()).await.unwrap();
+                            let (mut r, mut w) = s.split();
+                            let mut received = init.unwrap_or_default();
+                            loop {
+                                let chunk = r.read_bytes(64 * 1024).await.unwrap();
+                                if chunk.is_empty() {
+                                    break;
+                                }
+                                received.extend_from_slice(&chunk);
+                            }
+                            let reply = format!(
+                                "legacy-ack:{}:{}:{}",
+                                addr.addr,
+                                addr.port,
+                                std::str::from_utf8(&received).unwrap()
+                            );
+                            w.write_bytes(Bytes::from(reply)).await.unwrap();
+                            w.shutdown().await.unwrap();
+                        }
+                        RunAccStream::UDPSocket((mut r, w)) => {
+                            while let Ok(mut pkt) = r.read().await {
+                                pkt.data = [b"legacy-udp:".as_slice(), &pkt.data].concat();
+                                w.write(pkt).await.unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let conn_cfg = config::Connector {
+            name: "legacy-grpc".to_string(),
+            proto: "grpc".to_string(),
+            endpoint: Some(format!("http://127.0.0.1:{port}")),
+            user: None,
+            pw: Some("secret123".to_string()),
+            dns: None,
+            ipv6: None,
+            options: None,
+        };
+        let connector = GrpcRunConnector::new(&conn_cfg).await.unwrap();
+
+        // 1. Legacy gRPC TCP stream with half-close shutdown()
+        let stream = connector.connect("1.1.1.1:443".to_string()).await.unwrap();
+        let (mut r, mut w) = stream.split();
+        w.write(b"hello-legacy-pb").await.unwrap();
+        w.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        loop {
+            let chunk = r.read_bytes(4096).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            resp.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            std::str::from_utf8(&resp).unwrap(),
+            "legacy-ack:1.1.1.1:443:hello-legacy-pb"
+        );
+
+        // 2. Legacy gRPC UDP stream
+        let (mut udp_r, udp_w) = connector
+            .udp_tunnel("192.168.1.20:51000".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        udp_w
+            .write(UDPPacket {
+                meta: UDPMeta {
+                    src_addr: "192.168.1.20".to_string(),
+                    src_port: 51000,
+                    dst_addr: "8.8.8.8".to_string(),
+                    dst_port: 53,
+                },
+                data: b"dns-query".to_vec(),
+            })
+            .await
+            .unwrap();
+        let udp_resp = udp_r.read().await.unwrap();
+        assert_eq!(udp_resp.meta.dst_addr, "8.8.8.8");
+        assert_eq!(udp_resp.meta.dst_port, 53);
+        assert_eq!(
+            std::str::from_utf8(&udp_resp.data).unwrap(),
+            "legacy-udp:dns-query"
+        );
     }
 }

@@ -175,7 +175,7 @@ impl GrpcTransportOptions {
     }
 
     /// High-throughput defaults for `grpc` and `rev_grpc` transports:
-    /// - 8 MiB stream / 32 MiB connection H2 windows (instead of HTTP/2's 64 KiB RFC default)
+    /// - 8 MiB stream / 16 MiB connection H2 windows (instead of HTTP/2's 64 KiB RFC default)
     /// - 64 KiB max frame size, 512 concurrent streams, 1024 channel buffer
     /// - 30s HTTP/2 keepalive PINGs + 60s TCP keepalive enabled by default to survive NAT/proxies
     pub fn from_grpc_options(

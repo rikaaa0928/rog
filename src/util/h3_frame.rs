@@ -7,6 +7,8 @@ use crate::util::RunAddr;
 
 pub const H3_RAW_STREAM_PATH: &str = "/moe.rikaaa0928.rog.RogService/RawStream";
 pub const H3_RAW_UDP_PATH: &str = "/moe.rikaaa0928.rog.RogService/RawUdp";
+pub const LEGACY_GRPC_STREAM_PATH: &str = "/moe.rikaaa0928.rog.RogService/stream";
+pub const LEGACY_GRPC_UDP_PATH: &str = "/moe.rikaaa0928.rog.RogService/udp";
 
 pub const MAX_LPM_FRAME_SIZE: usize = 16 * 1024 * 1024;
 const DECODER_SHRINK_THRESHOLD: usize = 256 * 1024;

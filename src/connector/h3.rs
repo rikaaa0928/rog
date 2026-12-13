@@ -369,6 +369,8 @@ impl H3RunConnector {
                 None
             };
 
+        let allow_ipv6 = cfg.ipv6_enabled();
+
         let (quinn_ep_v4, quinn_ep_v6) = if let Some(ref client_cfg) = quinn_client_config {
             let ep_v4 =
                 quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
@@ -377,7 +379,7 @@ impl H3RunConnector {
                         ep.set_default_client_config(client_cfg.clone());
                         ep
                     });
-            let ep_v6 = if cfg.ipv6.unwrap_or(true) {
+            let ep_v6 = if allow_ipv6 {
                 quinn::Endpoint::client(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
                     .ok()
                     .map(|mut ep| {
@@ -405,7 +407,7 @@ impl H3RunConnector {
             pw,
             force_h2,
             fallback_h2,
-            allow_ipv6: cfg.ipv6.unwrap_or(true),
+            allow_ipv6,
             connect_timeout,
             stream_window,
             conn_window,
@@ -1326,5 +1328,24 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "Happy Eyeballs failover took too long: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_h3_connector_respects_options_ipv6_false() {
+        let mut opts = HashMap::new();
+        opts.insert("ipv6".to_string(), toml::Value::Boolean(false));
+        let conn_cfg = config::Connector {
+            name: "out".to_string(),
+            proto: "h3".to_string(),
+            endpoint: Some("h3c://127.0.0.1:443".to_string()),
+            user: None,
+            pw: Some("secret123".to_string()),
+            dns: None,
+            ipv6: None,
+            options: Some(opts),
+        };
+        let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
+        assert!(!connector.allow_ipv6);
+        assert!(connector.quinn_ep_v6.is_none());
     }
 }
