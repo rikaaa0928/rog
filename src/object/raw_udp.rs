@@ -80,20 +80,8 @@ pub async fn handle_raw_udp(
         )
     })?;
 
-    let connector_obj: Arc<Box<dyn RunConnector>>;
-    {
-        let mut cache_guard = connector_cache.lock().await;
-        if let Some(cached_connector) = cache_guard.get(client_name.as_str()) {
-            connector_obj = Arc::clone(cached_connector);
-            debug!("Reusing cached connector for UDP: {}", client_name);
-        } else {
-            debug!("Creating new connector for UDP: {}", client_name);
-            let new_connector = connector::create(conn_conf).await?;
-            let new_connector_arc = Arc::new(new_connector);
-            cache_guard.insert(client_name.clone(), Arc::clone(&new_connector_arc));
-            connector_obj = new_connector_arc;
-        }
-    }
+    let connector_obj =
+        connector::get_or_create(&connector_cache, client_name.as_str(), conn_conf).await?;
 
     let observe = observe_registry.open(ConnectionMeta {
         service: "rog".to_string(),

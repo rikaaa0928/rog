@@ -171,42 +171,22 @@ impl Object {
                                         }
                                     };
 
-                                    let connector_obj: Arc<Box<dyn RunConnector>>;
+                                    let connector_obj = match connector::get_or_create(
+                                        &connector_cache_clone,
+                                        client_name.as_str(),
+                                        conn_conf,
+                                    )
+                                    .await
                                     {
-                                        let mut connector_cache_guard =
-                                            connector_cache_clone.lock().await;
-                                        if let Some(cached_connector) =
-                                            connector_cache_guard.get(client_name.as_str())
-                                        {
-                                            connector_obj = Arc::clone(cached_connector);
-                                            debug!(
-                                                "Reusing cached connector for client: {}",
-                                                client_name
+                                        Ok(c) => c,
+                                        Err(e) => {
+                                            error!(
+                                                "Failed to create connector '{}': {}",
+                                                client_name, e
                                             );
-                                        } else {
-                                            debug!(
-                                                "Creating new connector for client: {}",
-                                                client_name
-                                            );
-                                            let new_connector =
-                                                match connector::create(conn_conf).await {
-                                                    Ok(c) => c,
-                                                    Err(e) => {
-                                                        error!(
-                                                            "Failed to create connector '{}': {}",
-                                                            client_name, e
-                                                        );
-                                                        return Ok(());
-                                                    }
-                                                };
-                                            let new_connector_arc = Arc::new(new_connector);
-                                            connector_cache_guard.insert(
-                                                client_name.clone(),
-                                                Arc::clone(&new_connector_arc),
-                                            );
-                                            connector_obj = new_connector_arc;
+                                            return Ok(());
                                         }
-                                    }
+                                    };
 
                                     debug!("Handshake successful {:?}", addr_ref);
                                     let connect_target = resolve_connect_target(
