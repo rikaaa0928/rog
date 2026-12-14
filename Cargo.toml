@@ -1,11 +1,13 @@
 [package]
 name = "rog"
-version = "0.1.18-dev.35"
+version = "0.1.18-dev.36"
 edition = "2024"
 
 [dependencies]
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query"] }
-tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "net", "fs", "macros", "signal"] }
+# Held below 1.54: from 1.54.0 the multi-thread runtime can busy-spin workers
+# on loaded proxies (see eycorsican/leaf@007f214), and must stay compatible with leaf.
+tokio = { version = ">=1, <1.54", features = ["rt", "rt-multi-thread", "net", "fs", "macros", "signal"] }
 log = "0.4.20"
 env_logger = "0.8.4"
 serde = { version = "1.0", features = ["derive"] }
