@@ -9,39 +9,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-upload:
-    name: Build and upload
+  build-linux:
+    name: Build Linux (${{ matrix.target }})
     permissions:
       contents: read
-    runs-on: ${{ matrix.os }}
-
+    runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        # You can add more, for any target you'd like!
         include:
-          - build: linux
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - build: linux-arm64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-          - build: linux-gnu
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+          - target: x86_64-unknown-linux-gnu
             platform: linux/amd64
-          - build: linux-arm64-gnu
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu
             platform: linux/arm64
-          - build: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - build: macos
-            os: macos-latest
-            target: x86_64-apple-darwin
-          - build: windows
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,32 +43,23 @@ jobs:
         with:
           use-cross: true
           command: build
-          args: --verbose --release --target ${{ matrix.target }} --bin rog
-      - name: Build archive and prepare for Docker
+          args: --verbose --release --locked --target ${{ matrix.target }} --bin rog
+      - name: Package archive and prepare for Docker
         shell: bash
         run: |
+          set -euo pipefail
           binary_name="rog"
           dirname="$binary_name-${{ env.VERSION }}-${{ matrix.target }}"
           mkdir "$dirname"
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            mv "target/${{ matrix.target }}/release/$binary_name.exe" "$dirname"
-          else
-            mv "target/${{ matrix.target }}/release/$binary_name" "$dirname"
-          fi
+          mv "target/${{ matrix.target }}/release/$binary_name" "$dirname"
 
-          # If this is a linux build for docker, copy the binary for the artifact
           if [ -n "${{ matrix.platform }}" ]; then
-            mkdir -p release/${{ matrix.platform }}
-            cp "$dirname/$binary_name" release/${{ matrix.platform }}/
+            mkdir -p "release/${{ matrix.platform }}"
+            cp "$dirname/$binary_name" "release/${{ matrix.platform }}/"
           fi
 
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            7z a "$dirname.zip" "$dirname"
-            echo "ASSET=$dirname.zip" >> $GITHUB_ENV
-          else
-            tar -czf "$dirname.tar.gz" "$dirname"
-            echo "ASSET=$dirname.tar.gz" >> $GITHUB_ENV
-          fi
+          tar -czf "$dirname.tar.gz" "$dirname"
+          echo "ASSET=$dirname.tar.gz" >> $GITHUB_ENV
       - name: Upload Docker binaries artifact
         if: matrix.platform
         uses: actions/upload-artifact@v4
@@ -99,9 +72,144 @@ jobs:
           name: release-asset-${{ matrix.target }}
           path: ${{ env.ASSET }}
 
+  build-windows:
+    name: Build Windows (x86_64-pc-windows-msvc)
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Get the release version from the tag
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+      - name: Install Protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --verbose --release --locked --target x86_64-pc-windows-msvc --bin rog
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          dirname="rog-${{ env.VERSION }}-x86_64-pc-windows-msvc"
+          mkdir "$dirname"
+          mv "target/x86_64-pc-windows-msvc/release/rog.exe" "$dirname"
+          7z a "$dirname.zip" "$dirname"
+          echo "ASSET=$dirname.zip" >> $GITHUB_ENV
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-x86_64-pc-windows-msvc
+          path: ${{ env.ASSET }}
+
+  build-macos:
+    name: Build macOS (universal targets)
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Get the release version from the tag
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+      - name: Install Protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build and package macOS targets
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --verbose --release --locked --target "$target" --bin rog
+            dirname="rog-${{ env.VERSION }}-${target}"
+            mkdir -p "$dirname"
+            mv "target/${target}/release/rog" "$dirname/"
+            tar -czf "${dirname}.tar.gz" "$dirname"
+          done
+      - name: Upload aarch64-apple-darwin asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-aarch64-apple-darwin
+          path: rog-${{ env.VERSION }}-aarch64-apple-darwin.tar.gz
+      - name: Upload x86_64-apple-darwin asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-x86_64-apple-darwin
+          path: rog-${{ env.VERSION }}-x86_64-apple-darwin.tar.gz
+
+  build-and-push-docker:
+    name: Build and push docker image
+    needs: build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Download all Docker binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: docker-binaries-*
+          path: release/
+      - name: Reorganize downloaded artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release/linux
+          for dir in release/docker-binaries-*; do
+            if [ -d "$dir/linux" ]; then
+              mv "$dir/linux"/* release/linux/
+            fi
+          done
+          echo "Final directory structure:"
+          ls -R release
+      - name: Get the release version from the tag
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate docker tags
+        id: gen_tags
+        shell: bash
+        run: |
+          tags="ghcr.io/rikaaa0928/rog:${{ env.VERSION }}"
+          if [[ "${{ env.VERSION }}" != *-* ]]; then
+            tags="$tags,ghcr.io/rikaaa0928/rog:latest"
+          fi
+          echo "tags=$tags" >> $GITHUB_OUTPUT
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.gen_tags.outputs.tags }}
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-and-upload
+    needs: [build-linux, build-windows, build-macos]
+    if: ${{ always() && needs.build-linux.result == 'success' && needs.build-windows.result != 'failure' && needs.build-macos.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -120,60 +228,3 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-assets/*
-
-  build-and-push-docker:
-    name: Build and push docker image
-    needs: build-and-upload
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Download all Docker binaries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: docker-binaries-*
-          path: release/
-      - name: Reorganize downloaded artifacts
-        run: |
-          # The download-artifact action places artifacts in subdirectories named after the artifact name.
-          # We need to move the contents to the structure our Dockerfile expects.
-          mkdir -p release/linux
-          for dir in release/docker-binaries-*; do
-            if [ -d "$dir/linux" ]; then
-              # Move the platform-specific directories (amd64, arm64) into the top-level release/linux directory
-              mv $dir/linux/* release/linux/
-            fi
-          done
-          # Verify the final structure, which should be release/linux/amd64/rog and release/linux/arm64/rog
-          echo "Final directory structure:"
-          ls -R release
-      - name: Get the release version from the tag
-        shell: bash
-        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v2
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Generate docker tags
-        id: gen_tags
-        shell: bash
-        run: |
-          tags="ghcr.io/rikaaa0928/rog:${{ env.VERSION }}"
-          if [[ "${{ env.VERSION }}" != *-* ]]; then
-            tags="$tags,ghcr.io/rikaaa0928/rog:latest"
-          fi
-          echo "tags=$tags" >> $GITHUB_OUTPUT
-      - name: Build and push
-        uses: docker/build-push-action@v4
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.gen_tags.outputs.tags }}
