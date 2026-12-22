@@ -134,20 +134,50 @@ pub struct Connector {
     pub user: Option<String>,
     pub pw: Option<String>,
     pub proto: String,
-    #[serde(default)]
+    #[serde(default, alias = "exit_ipv6")]
     pub ipv6: Option<bool>,
+    #[serde(default, alias = "entry_ipv6", alias = "transport_ipv6")]
+    pub tunnel_ipv6: Option<bool>,
     pub options: Option<HashMap<String, toml::Value>>,
 }
 
 impl Connector {
+    /// Whether traffic routed through / exiting this connector supports IPv6.
+    /// Controls DNS AAAA/ipv6hint filtering and target IPv6 eligibility. Defaults to `true`.
     pub fn ipv6_enabled(&self) -> bool {
+        self.exit_ipv6_enabled()
+    }
+
+    /// Explicit alias for `ipv6_enabled()`.
+    pub fn exit_ipv6_enabled(&self) -> bool {
         if let Some(v) = self.ipv6 {
             return v;
         }
         if let Some(v) = self
             .options
             .as_ref()
-            .and_then(|o| o.get("ipv6"))
+            .and_then(|o| o.get("ipv6").or_else(|| o.get("exit_ipv6")))
+            .and_then(|v| v.as_bool())
+        {
+            return v;
+        }
+        true
+    }
+
+    /// Whether dialing the connector's own tunnel endpoint may use IPv6.
+    /// Independent from `ipv6` / `exit_ipv6`; defaults to `true`.
+    pub fn tunnel_ipv6_enabled(&self) -> bool {
+        if let Some(v) = self.tunnel_ipv6 {
+            return v;
+        }
+        if let Some(v) = self
+            .options
+            .as_ref()
+            .and_then(|o| {
+                o.get("tunnel_ipv6")
+                    .or_else(|| o.get("entry_ipv6"))
+                    .or_else(|| o.get("transport_ipv6"))
+            })
             .and_then(|v| v.as_bool())
         {
             return v;
@@ -320,6 +350,27 @@ endpoint = "https://example.com:443"
 [connector.options]
 ipv6 = false
 
+[[connector]]
+name = "tunnel_v4_only"
+proto = "h3"
+endpoint = "https://example.com:443"
+tunnel_ipv6 = false
+
+[[connector]]
+name = "alias_both"
+proto = "h3"
+endpoint = "https://example.com:443"
+exit_ipv6 = false
+entry_ipv6 = true
+
+[[connector]]
+name = "opts_split"
+proto = "pb_tcp"
+endpoint = "relay.example.com:9290"
+[connector.options]
+exit_ipv6 = true
+transport_ipv6 = false
+
 [[router]]
 name = "main"
 default = "default_c"
@@ -327,7 +378,24 @@ default = "default_c"
         )
         .unwrap();
         assert!(cfg.connector[0].ipv6_enabled());
+        assert!(cfg.connector[0].tunnel_ipv6_enabled());
+
+        // ipv6 = false disables exit/payload IPv6 ONLY; tunnel_ipv6 stays independent (true).
         assert!(!cfg.connector[1].ipv6_enabled());
+        assert!(!cfg.connector[1].exit_ipv6_enabled());
+        assert!(cfg.connector[1].tunnel_ipv6_enabled());
+
         assert!(!cfg.connector[2].ipv6_enabled());
+        assert!(cfg.connector[2].tunnel_ipv6_enabled());
+
+        // tunnel_ipv6 = false disables tunnel entry IPv6 ONLY; exit IPv6 stays true.
+        assert!(cfg.connector[3].ipv6_enabled());
+        assert!(!cfg.connector[3].tunnel_ipv6_enabled());
+
+        assert!(!cfg.connector[4].ipv6_enabled());
+        assert!(cfg.connector[4].tunnel_ipv6_enabled());
+
+        assert!(cfg.connector[5].ipv6_enabled());
+        assert!(!cfg.connector[5].tunnel_ipv6_enabled());
     }
 }

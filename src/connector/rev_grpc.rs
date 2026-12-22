@@ -512,6 +512,7 @@ mod dns_cancel_tests {
             pw: Some("rev-secret".to_string()),
             dns: None,
             ipv6: None,
+            tunnel_ipv6: None,
             options: None,
         };
         let connector = RevGrpcRunConnector::new(&conn_cfg).await.unwrap();

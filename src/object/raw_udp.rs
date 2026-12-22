@@ -80,6 +80,14 @@ pub async fn handle_raw_udp(
         )
     })?;
 
+    if !conn_conf.ipv6_enabled() && crate::util::is_true_ipv6_ip(&dst_ip) {
+        debug!(
+            "Dropping IPv6 raw UDP target {}:{} on connector '{}' (ipv6=false)",
+            dst_ip, dst_port, client_name
+        );
+        return Ok(());
+    }
+
     let connector_obj =
         connector::get_or_create(&connector_cache, client_name.as_str(), conn_conf).await?;
 

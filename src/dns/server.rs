@@ -449,7 +449,7 @@ impl DnsServer {
                     .connector
                     .iter()
                     .find(|c| c.name == decision.outbound)
-                    .is_some_and(|c| !c.ipv6_enabled())
+                    .is_some_and(|c| !c.exit_ipv6_enabled())
             {
                 return true;
             }
@@ -1035,7 +1035,7 @@ impl DnsServer {
         if matched_cfg.proto == "block" {
             return Ok(message::error_reply(query, ResponseCode::Refused));
         }
-        let ipv6_disabled = self.cfg.disable_aaaa || !matched_cfg.ipv6_enabled();
+        let ipv6_disabled = self.cfg.disable_aaaa || !matched_cfg.exit_ipv6_enabled();
         if ipv6_disabled
             && query
                 .query()
@@ -2126,18 +2126,35 @@ name="dual"
 proto="tcp"
 [[connector]]
 name="v4only"
-proto="tcp"
+proto="h3"
+endpoint="https://relay.example.com:443"
+pw="secret"
 ipv6=false
+tunnel_ipv6=true
+[[connector]]
+name="tunnel_v4_only"
+proto="h3"
+endpoint="https://relay.example.com:443"
+pw="secret"
+tunnel_ipv6=false
 [[data]]
 name="v4domains"
 format="domain-suffix"
 data="v4only.example"
+[[data]]
+name="tunnel_v4_domains"
+format="domain-suffix"
+data="tunnelv4.example"
 [[router]]
 name="main"
 default="dual"
 [[router.route_rules]]
 name="v4domains"
 select="v4only"
+exclude=[]
+[[router.route_rules]]
+name="tunnel_v4_domains"
+select="tunnel_v4_only"
 exclude=[]
 "#
         ))
@@ -2237,6 +2254,22 @@ exclude=[]
                     "2001:db8::99".parse().unwrap()
                 )
                 .is_empty()
+        );
+
+        // 5. tunnel_ipv6=false alone does NOT block exit AAAA or strip HTTPS ipv6hint
+        let tunnel_v4_aaaa = query_type("ok.tunnelv4.example.", RecordType::AAAA, 606).await;
+        assert_eq!(tunnel_v4_aaaa.answers().len(), 1);
+        assert_eq!(upstream_aaaa_hits.load(Ordering::Relaxed), 3);
+        let tunnel_v4_https = query_type("ok.tunnelv4.example.", RecordType::HTTPS, 607).await;
+        let RData::HTTPS(tunnel_https) = tunnel_v4_https.answers()[0].data() else {
+            panic!("expected HTTPS record");
+        };
+        assert!(
+            tunnel_https
+                .0
+                .svc_params()
+                .iter()
+                .any(|(k, _)| *k == SvcParamKey::Ipv6Hint)
         );
 
         token.cancel();

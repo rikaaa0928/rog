@@ -201,7 +201,8 @@ name = "Proxy"
 proto = "h3"
 endpoint = "https://proxy.example.com:443"
 pw = "your_password"
-# ipv6 = true # Default true; set to false if this exit lacks IPv6 so DNS strips AAAA and HTTPS ipv6hint for domains routed here
+# ipv6 = true # Default true; exit/payload IPv6 switch — set to false if this exit lacks IPv6 so DNS strips AAAA/ipv6hint and IPv6 targets are rejected
+# tunnel_ipv6 = true # Default true; independent tunnel-entry IPv6 switch — controls whether dialing this connector's relay endpoint may use IPv6
 # Inherits dns and bootstrap_dns from [dns].default_servers / bootstrap_servers automatically
 [connector.options]
 connect_timeout_secs = 5

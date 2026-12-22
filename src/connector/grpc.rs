@@ -53,7 +53,8 @@ impl GrpcRunConnector {
             io::Error::new(ErrorKind::InvalidInput, err_msg)
         })?;
         let bootstrap_dns = crate::util::bootstrap::servers(&cfg.options)?;
-        let grpc_options = GrpcTransportOptions::from_grpc_options(&cfg.options);
+        let mut grpc_options = GrpcTransportOptions::from_grpc_options(&cfg.options);
+        grpc_options.tunnel_ipv6 = cfg.tunnel_ipv6_enabled();
         let pool_size = grpc_options.connections;
 
         let mut first_client = None;
@@ -264,6 +265,7 @@ mod tests {
             pw: Some("secret-grpc".to_string()),
             dns: None,
             ipv6: None,
+            tunnel_ipv6: None,
             options: None,
         };
         let connector = GrpcRunConnector::new(&conn_cfg).await.unwrap();
@@ -327,6 +329,7 @@ mod tests {
             pw: Some("secret-grpc".to_string()),
             dns: None,
             ipv6: None,
+            tunnel_ipv6: None,
             options: Some(tls_opts),
         };
         let tls_connector = GrpcRunConnector::new(&tls_conn_cfg).await.unwrap();

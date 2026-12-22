@@ -113,6 +113,7 @@ mod tests {
             user: None,
             pw: None,
             ipv6: Some(true),
+            tunnel_ipv6: Some(true),
             options: None,
         };
         let fast_res = timeout(

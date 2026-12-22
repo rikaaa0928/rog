@@ -58,7 +58,8 @@ dns = ["system", "223.5.5.5:53"] # 使用本机默认 DNS（如路由器 DHCP �
 name = "proxy_outbound"
 proto = "socks5"
 endpoint = "127.0.0.1:1081" # 代理服务器地址（未指定 dns 时自动继承 dns.default_servers）
-# ipv6 = true # 默认 true；若该出口节点不支持公网 IPv6 可设为 false，DNS 层将自动对路由到该节点的域名屏蔽 AAAA 及 HTTPS ipv6hint
+# ipv6 = true # 默认 true；若该出口节点不支持公网 IPv6 可设为 false，DNS 层将自动对路由到该节点的域名屏蔽 AAAA 及 HTTPS ipv6hint，并阻止 IPv6 目标流量走该出口
+# tunnel_ipv6 = true # 默认 true；独立控制隧道本身（连接中继服务器 endpoint）是否允许使用 IPv6，与 ipv6（隧道内出口流量）互不影响
 
 # gRPC / rev_grpc / h3 推荐传输配置，可放在 proto = "grpc" / "h3" 的 listener/connector
 # 或 reverse_server.options / proto = "rev_grpc" 的 listener 上。

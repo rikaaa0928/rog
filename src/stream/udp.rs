@@ -21,14 +21,17 @@ struct UdpResolveState {
 pub struct UdpRunStream {
     inner: Arc<UdpSocket>,
     src_addr: String,
+    allow_ipv6: bool,
     resolve_state: Arc<Mutex<UdpResolveState>>,
 }
 // 为 MyUdpStream 实现构造方法
 impl UdpRunStream {
+    #[allow(dead_code)]
     pub fn new(stream: Arc<UdpSocket>, src_addr: String) -> Self {
         Self {
             inner: stream,
             src_addr,
+            allow_ipv6: true,
             resolve_state: Arc::new(Mutex::new(UdpResolveState {
                 domain_to_ip: HashMap::new(),
                 ip_to_domain: HashMap::new(),
@@ -39,7 +42,16 @@ impl UdpRunStream {
     /// Create a reader/writer pair that share the same resolve state.
     /// The writer records domain→IP mappings, the reader uses them in reverse
     /// to restore domain names in response packets.
+    #[allow(dead_code)]
     pub fn new_pair(stream: Arc<UdpSocket>, src_addr: String) -> (UdpRunStream, UdpRunStream) {
+        Self::new_pair_with_ipv6(stream, src_addr, true)
+    }
+
+    pub fn new_pair_with_ipv6(
+        stream: Arc<UdpSocket>,
+        src_addr: String,
+        allow_ipv6: bool,
+    ) -> (UdpRunStream, UdpRunStream) {
         let shared_state = Arc::new(Mutex::new(UdpResolveState {
             domain_to_ip: HashMap::new(),
             ip_to_domain: HashMap::new(),
@@ -48,11 +60,13 @@ impl UdpRunStream {
             UdpRunStream {
                 inner: stream.clone(),
                 src_addr: src_addr.clone(),
+                allow_ipv6,
                 resolve_state: shared_state.clone(),
             },
             UdpRunStream {
                 inner: stream,
                 src_addr,
+                allow_ipv6,
                 resolve_state: shared_state,
             },
         )
@@ -63,6 +77,12 @@ impl UdpRunStream {
         {
             let state = self.resolve_state.lock().await;
             if let Some(addr) = state.domain_to_ip.get(&cache_key).copied() {
+                if !self.allow_ipv6 && addr.is_ipv6() && addr.ip().to_canonical().is_ipv6() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "IPv6 disabled on UDP connector",
+                    ));
+                }
                 return Ok(addr);
             }
         }
@@ -70,10 +90,23 @@ impl UdpRunStream {
         let is_domain = dst_addr.parse::<IpAddr>().is_err();
 
         let addr = match dst_addr.parse::<IpAddr>() {
-            Ok(ip) => SocketAddr::new(ip, dst_port),
+            Ok(ip) => {
+                if !self.allow_ipv6 && matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "IPv6 disabled on UDP connector",
+                    ));
+                }
+                SocketAddr::new(ip, dst_port)
+            }
             Err(_) => {
-                let prefers_ipv4 = self.inner.local_addr()?.is_ipv4();
-                let resolved: Vec<SocketAddr> = lookup_host((dst_addr, dst_port)).await?.collect();
+                let prefers_ipv4 = !self.allow_ipv6 || self.inner.local_addr()?.is_ipv4();
+                let mut resolved: Vec<SocketAddr> =
+                    lookup_host((dst_addr, dst_port)).await?.collect();
+                if !self.allow_ipv6 {
+                    resolved.retain(|a| a.is_ipv4());
+                }
                 resolved
                     .iter()
                     .copied()

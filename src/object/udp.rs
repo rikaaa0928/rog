@@ -108,6 +108,14 @@ pub async fn handle_udp_connection(
         )
         .await;
     let conn_conf = config.connector.get(client_name.as_str()).unwrap();
+    if !conn_conf.ipv6_enabled() && crate::util::is_true_ipv6_ip(&udp_packet.meta.dst_addr) {
+        debug!(
+            "Dropping IPv6 UDP target {}:{} on connector '{}' (ipv6=false)",
+            udp_packet.meta.dst_addr, udp_packet.meta.dst_port, client_name
+        );
+        cancel_token.cancel();
+        return Ok(());
+    }
     let ctor = connector::get_or_create(&connector_cache, client_name.as_str(), conn_conf).await?;
     let observe = observe_registry.open(ConnectionMeta {
         service: "rog".to_string(),

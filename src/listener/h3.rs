@@ -553,6 +553,7 @@ mod tests {
                 pw: Some("secret123".to_string()),
                 dns: None,
                 ipv6: None,
+                tunnel_ipv6: None,
                 options: None,
             };
             let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
@@ -672,6 +673,7 @@ mod tests {
             pw: Some("secret123".to_string()),
             dns: None,
             ipv6: None,
+            tunnel_ipv6: None,
             options: None,
         };
         let connector = GrpcRunConnector::new(&conn_cfg).await.unwrap();

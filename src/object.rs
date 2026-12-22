@@ -194,8 +194,20 @@ impl Object {
                                         sniffed_domain.as_deref(),
                                         sniff_cfg_clone.override_destination,
                                     );
-                                    let client_stream_res =
-                                        Arc::clone(&connector_obj).connect(connect_target).await;
+                                    let client_stream_res = if !conn_conf.ipv6_enabled()
+                                        && crate::util::is_true_ipv6_endpoint(&connect_target)
+                                    {
+                                        debug!(
+                                            "Rejecting IPv6 TCP target '{}' on connector '{}' (ipv6=false)",
+                                            connect_target, client_name
+                                        );
+                                        Err(io::Error::new(
+                                            io::ErrorKind::AddrNotAvailable,
+                                            "IPv6 destination disabled on connector",
+                                        ))
+                                    } else {
+                                        Arc::clone(&connector_obj).connect(connect_target).await
+                                    };
 
                                     let error_occurred = client_stream_res.is_err();
                                     debug!(
@@ -206,12 +218,23 @@ impl Object {
                                     let client_stream = match client_stream_res {
                                         Ok(s) => s,
                                         Err(e) => {
-                                            error!(
-                                                "Connector '{}' failed to connect to {:?}: {}",
-                                                client_name,
-                                                addr_ref.endpoint(),
-                                                e
-                                            );
+                                            if e.kind() == io::ErrorKind::AddrNotAvailable
+                                                && !conn_conf.ipv6_enabled()
+                                            {
+                                                debug!(
+                                                    "Connector '{}' rejected IPv6 target {:?}: {}",
+                                                    client_name,
+                                                    addr_ref.endpoint(),
+                                                    e
+                                                );
+                                            } else {
+                                                error!(
+                                                    "Connector '{}' failed to connect to {:?}: {}",
+                                                    client_name,
+                                                    addr_ref.endpoint(),
+                                                    e
+                                                );
+                                            }
                                             // We still need to run post_handshake to inform the client
                                             if let Err(e) = main_acceptor_clone
                                                 .post_handshake(tcp_stream.as_mut(), true, 0)

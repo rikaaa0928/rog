@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 
 pub struct PbTcpRunConnector {
     cfg: config::Connector,
+    tunnel_ipv6: bool,
 }
 
 impl PbTcpRunConnector {
@@ -21,7 +22,10 @@ impl PbTcpRunConnector {
                 "pb_tcp connector config is missing 'endpoint'",
             )
         })?;
-        Ok(Self { cfg: cfg.clone() })
+        Ok(Self {
+            cfg: cfg.clone(),
+            tunnel_ipv6: cfg.tunnel_ipv6_enabled(),
+        })
     }
 }
 
@@ -34,6 +38,7 @@ impl RunConnector for PbTcpRunConnector {
         let stream = crate::util::bootstrap::connect_endpoint(
             self.cfg.endpoint.as_ref().unwrap(),
             &self.cfg.options,
+            self.tunnel_ipv6,
         )
         .await?;
         let (reader, mut writer) = stream.into_split();
@@ -66,6 +71,7 @@ impl RunConnector for PbTcpRunConnector {
         let stream = crate::util::bootstrap::connect_endpoint(
             self.cfg.endpoint.as_ref().unwrap(),
             &self.cfg.options,
+            self.tunnel_ipv6,
         )
         .await?;
         let (reader, mut writer) = stream.into_split();
@@ -84,5 +90,62 @@ impl RunConnector for PbTcpRunConnector {
                 pw,
             )) as Box<dyn RunUdpWriter>,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pb_tcp_separates_tunnel_ipv6_from_exit_ipv6() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {}
+        });
+
+        // ipv6 = false (exit only), tunnel_ipv6 unset (default true):
+        // dialing IPv6 tunnel endpoint [::1]:port must succeed at TCP layer.
+        let cfg_exit_v4_tunnel_dual = config::Connector {
+            name: "pb".to_string(),
+            proto: "pb_tcp".to_string(),
+            endpoint: Some(format!("[::1]:{port}")),
+            user: None,
+            pw: Some("secret".to_string()),
+            dns: None,
+            ipv6: Some(false),
+            tunnel_ipv6: None,
+            options: None,
+        };
+        let ctor_ok = PbTcpRunConnector::new(&cfg_exit_v4_tunnel_dual).unwrap();
+        assert!(ctor_ok.tunnel_ipv6);
+        assert!(ctor_ok.connect("1.1.1.1:443".to_string()).await.is_ok());
+
+        // ipv6 = true (exit dual), tunnel_ipv6 = false:
+        // dialing IPv6 tunnel endpoint [::1]:port must be rejected cleanly.
+        let cfg_tunnel_v4_only = config::Connector {
+            name: "pb".to_string(),
+            proto: "pb_tcp".to_string(),
+            endpoint: Some(format!("[::1]:{port}")),
+            user: None,
+            pw: Some("secret".to_string()),
+            dns: None,
+            ipv6: Some(true),
+            tunnel_ipv6: Some(false),
+            options: None,
+        };
+        let ctor_blocked = PbTcpRunConnector::new(&cfg_tunnel_v4_only).unwrap();
+        assert!(!ctor_blocked.tunnel_ipv6);
+        let err = ctor_blocked
+            .connect("1.1.1.1:443".to_string())
+            .await
+            .err()
+            .expect("tunnel_ipv6=false must reject IPv6 endpoint");
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+
+        accept_task.abort();
     }
 }

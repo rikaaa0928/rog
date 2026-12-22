@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "rog"
-version = "0.1.18-dev.36"
+version = "0.1.18-dev.37"
 dependencies = [
  "aho-corasick",
  "async-trait",

@@ -55,6 +55,24 @@ pub fn parse_socket_addr(endpoint: &str) -> std::io::Result<std::net::SocketAddr
     ))
 }
 
+/// Returns `true` if `addr` is a non-IPv4-mapped IPv6 address literal.
+pub(crate) fn is_true_ipv6_ip(addr: &str) -> bool {
+    addr.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| match ip {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none(),
+            std::net::IpAddr::V4(_) => false,
+        })
+}
+
+/// Returns `true` if `endpoint` (`ip:port` or `[ipv6]:port`) has a non-IPv4-mapped IPv6 host literal.
+pub(crate) fn is_true_ipv6_endpoint(endpoint: &str) -> bool {
+    parse_socket_addr(endpoint).is_ok_and(|sa| match sa.ip() {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none(),
+        std::net::IpAddr::V4(_) => false,
+    })
+}
+
 impl RunAddr {
     pub(crate) fn endpoint(&self) -> String {
         format_endpoint(&self.addr, self.port)

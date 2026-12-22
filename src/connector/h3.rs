@@ -203,7 +203,7 @@ pub struct H3RunConnector {
     pw: String,
     force_h2: bool,
     fallback_h2: bool,
-    allow_ipv6: bool,
+    allow_tunnel_ipv6: bool,
     connect_timeout: Duration,
     stream_window: u32,
     conn_window: u32,
@@ -369,7 +369,7 @@ impl H3RunConnector {
                 None
             };
 
-        let allow_ipv6 = cfg.ipv6_enabled();
+        let allow_tunnel_ipv6 = cfg.tunnel_ipv6_enabled();
 
         let (quinn_ep_v4, quinn_ep_v6) = if let Some(ref client_cfg) = quinn_client_config {
             let ep_v4 =
@@ -379,7 +379,7 @@ impl H3RunConnector {
                         ep.set_default_client_config(client_cfg.clone());
                         ep
                     });
-            let ep_v6 = if allow_ipv6 {
+            let ep_v6 = if allow_tunnel_ipv6 {
                 quinn::Endpoint::client(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
                     .ok()
                     .map(|mut ep| {
@@ -407,7 +407,7 @@ impl H3RunConnector {
             pw,
             force_h2,
             fallback_h2,
-            allow_ipv6,
+            allow_tunnel_ipv6,
             connect_timeout,
             stream_window,
             conn_window,
@@ -481,14 +481,36 @@ impl H3RunConnector {
 
     async fn resolve_target_addrs(&self) -> io::Result<Vec<SocketAddr>> {
         let mut addrs = if let Some(ref servers) = self.bootstrap_dns {
-            crate::util::bootstrap::resolve(&self.host, self.port, servers).await?
+            crate::util::bootstrap::resolve(
+                &self.host,
+                self.port,
+                servers,
+                self.allow_tunnel_ipv6,
+            )
+            .await?
         } else if let Ok(ip) = self.host.parse::<IpAddr>() {
+            if !self.allow_tunnel_ipv6
+                && matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none())
+            {
+                return Err(io::Error::new(
+                    ErrorKind::AddrNotAvailable,
+                    format!(
+                        "IPv6 tunnel endpoint '{}' is disabled by tunnel_ipv6=false",
+                        self.host
+                    ),
+                ));
+            }
             vec![SocketAddr::new(ip, self.port)]
         } else {
             let lookup = format!("{}:{}", self.host, self.port);
-            tokio::net::lookup_host(lookup).await?.collect()
+            let collected: Vec<SocketAddr> = tokio::net::lookup_host(lookup).await?.collect();
+            if self.allow_tunnel_ipv6 {
+                crate::util::bootstrap::interleave_addrs(collected)
+            } else {
+                collected
+            }
         };
-        if !self.allow_ipv6 {
+        if !self.allow_tunnel_ipv6 {
             addrs.retain(|a| a.is_ipv4());
         }
         if addrs.is_empty() {
@@ -627,112 +649,206 @@ impl H3RunConnector {
         Err(last_err.unwrap_or_else(|| io::Error::other("no usable address for QUIC H3")))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_single_h2(
+        remote_addr: SocketAddr,
+        host: String,
+        authority: String,
+        connect_timeout: Duration,
+        stream_window: u32,
+        conn_window: u32,
+        tls_client_config_h2: Arc<rustls::ClientConfig>,
+        grpc_opts: GrpcTransportOptions,
+        use_tls: bool,
+        is_fallback: bool,
+    ) -> io::Result<(ActiveClientConn, Arc<AtomicBool>)> {
+        let tcp = tokio::time::timeout(
+            connect_timeout,
+            tokio::net::TcpStream::connect(remote_addr),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                format!("TCP connect to {} timed out", remote_addr),
+            )
+        })??;
+
+        let _ = tcp.set_nodelay(grpc_opts.tcp_nodelay);
+        if let Some(tcp_keepalive) = grpc_opts.tcp_keepalive {
+            let _ = crate::util::grpc_transport::apply_tcp_keepalive(
+                &tcp,
+                tcp_keepalive,
+                grpc_opts.tcp_keepalive_interval,
+                grpc_opts.tcp_keepalive_retries,
+            );
+        }
+        if let Some(user_timeout) = grpc_opts.tcp_user_timeout {
+            let _ = crate::util::grpc_transport::apply_tcp_user_timeout(&tcp, user_timeout);
+        }
+
+        let mut h2_builder = h2::client::Builder::new();
+        h2_builder
+            .initial_window_size(stream_window)
+            .initial_connection_window_size(conn_window)
+            .max_frame_size(DEFAULT_H2_MAX_FRAME_SIZE);
+        let keep_alive_interval = grpc_opts.effective_keep_alive_interval();
+        let keep_alive_timeout = grpc_opts.keep_alive_timeout;
+
+        if use_tls {
+            let connector = tokio_rustls::TlsConnector::from(tls_client_config_h2);
+            let server_name = ServerName::try_from(host)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid TLS server name"))?;
+            let tls_stream = tokio::time::timeout(
+                connect_timeout,
+                connector.connect(server_name, tcp),
+            )
+            .await
+            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "TLS handshake timeout"))?
+            .map_err(|e| io::Error::other(format!("TLS handshake error: {e}")))?;
+
+            let (sender, conn) = h2_builder
+                .handshake(tls_stream)
+                .await
+                .map_err(|e| io::Error::other(format!("h2 handshake error: {e}")))?;
+            let driver_label = if is_fallback {
+                "H2 fallback TLS"
+            } else {
+                "H2 TLS"
+            };
+            let alive = spawn_h2_driver(
+                conn,
+                authority.clone(),
+                keep_alive_interval,
+                keep_alive_timeout,
+                driver_label,
+            );
+            if is_fallback {
+                info!(
+                    "H2 (TLS fallback) connection established to {} ({})",
+                    authority, remote_addr
+                );
+            } else {
+                info!(
+                    "H2 (TLS) connection established to {} ({})",
+                    authority, remote_addr
+                );
+            }
+            Ok((ActiveClientConn::H2(sender), alive))
+        } else {
+            let (sender, conn) = h2_builder
+                .handshake(tcp)
+                .await
+                .map_err(|e| io::Error::other(format!("h2c handshake error: {e}")))?;
+            let alive = spawn_h2_driver(
+                conn,
+                authority.clone(),
+                keep_alive_interval,
+                keep_alive_timeout,
+                "H2c",
+            );
+            info!("H2c connection established to {} ({})", authority, remote_addr);
+            Ok((ActiveClientConn::H2(sender), alive))
+        }
+    }
+
     async fn establish_h2(
         &self,
         addrs: &[SocketAddr],
         use_tls: bool,
         is_fallback: bool,
     ) -> io::Result<(ActiveClientConn, Arc<AtomicBool>)> {
-        let mut last_err = None;
-        for &remote_addr in addrs {
-            match tokio::time::timeout(
+        if addrs.is_empty() {
+            return Err(io::Error::other("no usable address for H2"));
+        }
+        if addrs.len() == 1 {
+            return Self::connect_single_h2(
+                addrs[0],
+                self.host.clone(),
+                self.authority.clone(),
                 self.connect_timeout,
-                tokio::net::TcpStream::connect(remote_addr),
+                self.stream_window,
+                self.conn_window,
+                self.tls_client_config_h2.clone(),
+                self.grpc_opts.clone(),
+                use_tls,
+                is_fallback,
             )
-            .await
-            {
-                Ok(Ok(tcp)) => {
-                    let _ = tcp.set_nodelay(self.grpc_opts.tcp_nodelay);
-                    if let Some(tcp_keepalive) = self.grpc_opts.tcp_keepalive {
-                        let _ = crate::util::grpc_transport::apply_tcp_keepalive(
-                            &tcp,
-                            tcp_keepalive,
-                            self.grpc_opts.tcp_keepalive_interval,
-                            self.grpc_opts.tcp_keepalive_retries,
-                        );
-                    }
-                    if let Some(user_timeout) = self.grpc_opts.tcp_user_timeout {
-                        let _ = crate::util::grpc_transport::apply_tcp_user_timeout(
-                            &tcp,
-                            user_timeout,
-                        );
-                    }
-                    let mut h2_builder = h2::client::Builder::new();
-                    h2_builder
-                        .initial_window_size(self.stream_window)
-                        .initial_connection_window_size(self.conn_window)
-                        .max_frame_size(DEFAULT_H2_MAX_FRAME_SIZE);
-                    let keep_alive_interval = self.grpc_opts.effective_keep_alive_interval();
-                    let keep_alive_timeout = self.grpc_opts.keep_alive_timeout;
+            .await;
+        }
 
-                    if use_tls {
-                        let connector =
-                            tokio_rustls::TlsConnector::from(self.tls_client_config_h2.clone());
-                        let server_name =
-                            ServerName::try_from(self.host.clone()).map_err(|_| {
-                                io::Error::new(ErrorKind::InvalidInput, "invalid TLS server name")
-                            })?;
-                        let tls_stream = tokio::time::timeout(
-                            self.connect_timeout,
-                            connector.connect(server_name, tcp),
-                        )
-                        .await
-                        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "TLS handshake timeout"))?
-                        .map_err(|e| io::Error::other(format!("TLS handshake error: {e}")))?;
+        // Happy Eyeballs staggered race (150ms stagger) across TCP+TLS+H2 so a blackholed
+        // IPv4/IPv6 family or endpoint does not stall for the full connect_timeout.
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut iter = addrs.iter().copied();
+        if let Some(addr) = iter.next() {
+            join_set.spawn(Self::connect_single_h2(
+                addr,
+                self.host.clone(),
+                self.authority.clone(),
+                self.connect_timeout,
+                self.stream_window,
+                self.conn_window,
+                self.tls_client_config_h2.clone(),
+                self.grpc_opts.clone(),
+                use_tls,
+                is_fallback,
+            ));
+        }
 
-                        let (sender, conn) = h2_builder
-                            .handshake(tls_stream)
-                            .await
-                            .map_err(|e| io::Error::other(format!("h2 handshake error: {e}")))?;
-                        let driver_label = if is_fallback {
-                            "H2 fallback TLS"
-                        } else {
-                            "H2 TLS"
-                        };
-                        let alive = spawn_h2_driver(
-                            conn,
-                            self.authority.clone(),
-                            keep_alive_interval,
-                            keep_alive_timeout,
-                            driver_label,
-                        );
-                        if is_fallback {
-                            info!(
-                                "H2 (TLS fallback) connection established to {} ({})",
-                                self.authority, remote_addr
-                            );
-                        } else {
-                            info!(
-                                "H2 (TLS) connection established to {} ({})",
-                                self.authority, remote_addr
-                            );
+        let mut last_err = None;
+        let stagger = Duration::from_millis(150);
+        loop {
+            if let Some(next_addr) = iter.next() {
+                tokio::select! {
+                    biased;
+                    res = join_set.join_next() => {
+                        match res {
+                            Some(Ok(Ok(ok))) => {
+                                join_set.abort_all();
+                                return Ok(ok);
+                            }
+                            Some(Ok(Err(e))) => last_err = Some(e),
+                            Some(Err(e)) => last_err = Some(io::Error::other(e.to_string())),
+                            None => {}
                         }
-                        return Ok((ActiveClientConn::H2(sender), alive));
-                    } else {
-                        let (sender, conn) = h2_builder
-                            .handshake(tcp)
-                            .await
-                            .map_err(|e| io::Error::other(format!("h2c handshake error: {e}")))?;
-                        let alive = spawn_h2_driver(
-                            conn,
+                        join_set.spawn(Self::connect_single_h2(
+                            next_addr,
+                            self.host.clone(),
                             self.authority.clone(),
-                            keep_alive_interval,
-                            keep_alive_timeout,
-                            "H2c",
-                        );
-                        info!(
-                            "H2c connection established to {} ({})",
-                            self.authority, remote_addr
-                        );
-                        return Ok((ActiveClientConn::H2(sender), alive));
+                            self.connect_timeout,
+                            self.stream_window,
+                            self.conn_window,
+                            self.tls_client_config_h2.clone(),
+                            self.grpc_opts.clone(),
+                            use_tls,
+                            is_fallback,
+                        ));
+                    }
+                    _ = tokio::time::sleep(stagger) => {
+                        join_set.spawn(Self::connect_single_h2(
+                            next_addr,
+                            self.host.clone(),
+                            self.authority.clone(),
+                            self.connect_timeout,
+                            self.stream_window,
+                            self.conn_window,
+                            self.tls_client_config_h2.clone(),
+                            self.grpc_opts.clone(),
+                            use_tls,
+                            is_fallback,
+                        ));
                     }
                 }
-                Ok(Err(e)) => last_err = Some(e),
-                Err(_) => {
-                    last_err = Some(io::Error::new(
-                        ErrorKind::TimedOut,
-                        format!("TCP connect to {} timed out", remote_addr),
-                    ));
+            } else {
+                match join_set.join_next().await {
+                    Some(Ok(Ok(ok))) => {
+                        join_set.abort_all();
+                        return Ok(ok);
+                    }
+                    Some(Ok(Err(e))) => last_err = Some(e),
+                    Some(Err(e)) => last_err = Some(io::Error::other(e.to_string())),
+                    None => break,
                 }
             }
         }
@@ -1128,6 +1244,7 @@ mod tests {
                 pw: Some("secret123".to_string()),
                 dns: None,
                 ipv6: None,
+                tunnel_ipv6: None,
                 options: Some(opts),
             };
             let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
@@ -1179,6 +1296,7 @@ mod tests {
             pw: Some("secret123".to_string()),
             dns: None,
             ipv6: None,
+            tunnel_ipv6: None,
             options: Some(opts),
         };
         let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
@@ -1273,6 +1391,7 @@ mod tests {
             pw: Some("secret123".to_string()),
             dns: None,
             ipv6: None,
+            tunnel_ipv6: None,
             options: Some(opts),
         };
         let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
@@ -1309,6 +1428,7 @@ mod tests {
             pw: Some("secret123".to_string()),
             dns: None,
             ipv6: None,
+            tunnel_ipv6: None,
             options: None,
         };
         let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
@@ -1331,10 +1451,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_h3_connector_respects_options_ipv6_false() {
-        let mut opts = HashMap::new();
-        opts.insert("ipv6".to_string(), toml::Value::Boolean(false));
+    async fn test_h2_happy_eyeballs_fast_failover() {
+        let port = free_port();
+        let _acc = spawn_test_h3_listener(port).await;
+
         let conn_cfg = config::Connector {
+            name: "out".to_string(),
+            proto: "h3".to_string(),
+            endpoint: Some(format!("h2c://127.0.0.1:{port}")),
+            user: None,
+            pw: Some("secret123".to_string()),
+            dns: None,
+            ipv6: None,
+            tunnel_ipv6: None,
+            options: None,
+        };
+        let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
+
+        // Address #0: accepts TCP then never answers H2 SETTINGS (simulates stalled/blackholed TLS/H2 peer)
+        let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap();
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stalled_listener.accept().await {
+                held.push(s);
+            }
+        });
+        let working_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        let started = Instant::now();
+        let (_conn, _alive) = connector
+            .establish_h2(&[stalled_addr, working_addr], false, false)
+            .await
+            .expect("Happy Eyeballs H2 should fail over past stalled peer");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Happy Eyeballs H2 failover took too long: {elapsed:?}"
+        );
+        stall_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_h3_connector_separates_exit_ipv6_and_tunnel_ipv6() {
+        // 1. ipv6 = false (exit only) with tunnel_ipv6 unset -> tunnel entry STILL allows IPv6!
+        let mut opts_exit_only = HashMap::new();
+        opts_exit_only.insert("ipv6".to_string(), toml::Value::Boolean(false));
+        let cfg_exit_v4 = config::Connector {
             name: "out".to_string(),
             proto: "h3".to_string(),
             endpoint: Some("h3c://127.0.0.1:443".to_string()),
@@ -1342,10 +1505,31 @@ mod tests {
             pw: Some("secret123".to_string()),
             dns: None,
             ipv6: None,
-            options: Some(opts),
+            tunnel_ipv6: None,
+            options: Some(opts_exit_only),
         };
-        let connector = H3RunConnector::new(&conn_cfg).await.unwrap();
-        assert!(!connector.allow_ipv6);
-        assert!(connector.quinn_ep_v6.is_none());
+        let ctor_exit_v4 = H3RunConnector::new(&cfg_exit_v4).await.unwrap();
+        assert!(ctor_exit_v4.allow_tunnel_ipv6);
+        assert!(ctor_exit_v4.quinn_ep_v6.is_some());
+
+        // 2. tunnel_ipv6 = false (tunnel entry v4 only) -> disables quinn_ep_v6 & rejects IPv6 literal endpoint
+        let mut opts_tunnel_v4 = HashMap::new();
+        opts_tunnel_v4.insert("tunnel_ipv6".to_string(), toml::Value::Boolean(false));
+        let cfg_tunnel_v4 = config::Connector {
+            name: "out".to_string(),
+            proto: "h3".to_string(),
+            endpoint: Some("h3c://[::1]:443".to_string()),
+            user: None,
+            pw: Some("secret123".to_string()),
+            dns: None,
+            ipv6: Some(true),
+            tunnel_ipv6: None,
+            options: Some(opts_tunnel_v4),
+        };
+        let ctor_tunnel_v4 = H3RunConnector::new(&cfg_tunnel_v4).await.unwrap();
+        assert!(!ctor_tunnel_v4.allow_tunnel_ipv6);
+        assert!(ctor_tunnel_v4.quinn_ep_v6.is_none());
+        let err = ctor_tunnel_v4.resolve_target_addrs().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AddrNotAvailable);
     }
 }

@@ -165,6 +165,7 @@ pub(crate) struct GrpcTransportOptions {
     pub max_decoding_message_size: Option<usize>,
     pub max_encoding_message_size: Option<usize>,
     pub connections: usize,
+    pub tunnel_ipv6: bool,
     pub insecure: bool,
     pub ca_cert: Option<String>,
 }
@@ -330,6 +331,11 @@ impl GrpcTransportOptions {
             )
             .or(max_message_size),
             connections,
+            tunnel_ipv6: option_bool(
+                options,
+                &["tunnel_ipv6", "entry_ipv6", "transport_ipv6"],
+                true,
+            ),
             insecure: option_bool(options, &["insecure", "skip_cert_verify"], false),
             ca_cert: option_value(options, &["ca_cert", "ca_path"])
                 .and_then(|v| v.as_str())
@@ -469,7 +475,7 @@ pub(crate) async fn connect_channel_without_proxy(
 
 pub(crate) async fn connect_channel_with_options(
     endpoint: Endpoint,
-    _options: &GrpcTransportOptions,
+    options: &GrpcTransportOptions,
     bootstrap_dns: Option<Vec<std::net::SocketAddr>>,
 ) -> Result<Channel, tonic::transport::Error> {
     let tcp_nodelay = endpoint.get_tcp_nodelay();
@@ -477,6 +483,7 @@ pub(crate) async fn connect_channel_with_options(
     let tcp_keepalive = endpoint.get_tcp_keepalive();
     let tcp_keepalive_interval = endpoint.get_tcp_keepalive_interval();
     let tcp_keepalive_retries = endpoint.get_tcp_keepalive_retries();
+    let tunnel_ipv6 = options.tunnel_ipv6;
 
     endpoint
         .connect_with_connector(service_fn(move |uri: Uri| {
@@ -492,7 +499,14 @@ pub(crate) async fn connect_channel_with_options(
                     io::Error::new(io::ErrorKind::InvalidInput, "grpc endpoint missing host")
                 })?;
                 let port = uri.port_u16().unwrap_or_else(|| default_port(&uri));
-                let connect = crate::util::bootstrap::connect(host, port, bootstrap_dns.as_deref());
+                let dial_timeout = connect_timeout.unwrap_or_else(|| Duration::from_secs(5));
+                let connect = crate::util::bootstrap::connect(
+                    host,
+                    port,
+                    bootstrap_dns.as_deref(),
+                    dial_timeout,
+                    tunnel_ipv6,
+                );
                 let stream = match connect_timeout {
                     Some(duration) => timeout(duration, connect).await.map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "grpc connect timeout")

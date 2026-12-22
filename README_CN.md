@@ -209,7 +209,8 @@ name = "Proxy"
 proto = "h3"
 endpoint = "https://proxy.example.com:443"
 pw = "your_password"
-# ipv6 = true # 默认 true；若该出口无公网 IPv6 可设为 false，DNS 层将对路由到该节点的域名自动屏蔽 AAAA 与 HTTPS ipv6hint
+# ipv6 = true # 默认 true；出口/隧道内流量 IPv6 开关：若该出口无公网 IPv6 可设为 false，DNS 层将自动屏蔽 AAAA 与 HTTPS ipv6hint 并拦截该出口的 IPv6 目标流量
+# tunnel_ipv6 = true # 默认 true；隧道入口 IPv6 独立开关：仅控制连接该中继节点 endpoint 本身时是否允许解析与拨号 IPv6（与 ipv6 互不影响）
 # 未配置 dns 和 bootstrap_dns 时，自动回退使用 [dns].default_servers / bootstrap_servers
 [connector.options]
 connect_timeout_secs = 5
